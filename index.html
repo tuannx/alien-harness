@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+  try {
+    document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+  } catch (_) {}
+  </script>
+  <title>alien-harness Benchmarks: 100 Concurrent Sessions &amp; 20-Competitor Scorecard</title>
+  <meta name="description" content="Measured native Alien agent harness benchmarks: 100 concurrent sessions fleet density, embabel-agent field trial, live codegraph RPC, 10/10 mutation testing, and 21-system 30-axis scorecard.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <div id="sort-status" class="sr-only" role="status" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">AH</span>
+        <div>
+          <p class="eyebrow">Pure-Alien Native Coding Agent Harness</p>
+          <h1>Benchmarks &amp; 20-Competitor Scorecard</h1>
+        </div>
+      </div>
+      <nav class="header-nav" aria-label="Primary sections">
+        <a href="#fleet">100 Sessions</a>
+        <a href="#ranking">21-System Rank</a>
+        <a href="#pillars">Pillars</a>
+        <a href="#matrix">30-Axis Matrix</a>
+        <a href="#embabel">Field Trial</a>
+        <a href="#pit">PIT 10/10</a>
+        <button id="theme-toggle" type="button" class="theme-btn" aria-label="Toggle color scheme">
+          <span class="theme-label-dark">Dark</span>
+          <span class="theme-label-light">Light</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <section class="hero" aria-label="Headline measured metrics">
+      <p class="hero-lead">
+        Interactive benchmark suite for <code>alien-harness</code>
+        (<span id="meta-shas">loading...</span>) comparing measured local fleet scaling,
+        real-world Kotlin repo performance, mutation rigor, and a 30-axis weighted evaluation across 20 competitors.
+      </p>
+      <div id="kpi-grid" class="kpi-grid" aria-live="polite"></div>
+      <div class="banner-note">
+        <strong>Evidence policy:</strong>
+        <span class="badge badge-local">measured_local</span> marks real local runs on this host (<code>alien-harness</code> and <code>dsh</code>).
+        <span class="badge badge-inferred">public_docs_inferred</span> marks scores estimated from public docs for the other 19 systems.
+        <span class="badge badge-proj">extrapolated_from_measured</span> marks linear projections where a competitor could not safely run 100 simultaneous sessions.
+      </div>
+    </section>
+
+    <section id="fleet" class="section">
+      <div class="section-head">
+        <h2>100 Concurrent Sessions Fleet Density</h2>
+        <p id="fleet-subtitle" class="muted">Real simultaneous OS processes executing 4-turn multi-tool read-only loops on embabel-agent.</p>
+      </div>
+      <div class="chart-grid">
+        <figure class="card chart-card">
+          <figcaption>Aggregate Concurrent Peak RSS (MiB, lower is better)</figcaption>
+          <div id="chart-fleet-rss" class="chart-box"></div>
+        </figure>
+        <figure class="card chart-card">
+          <figcaption>Fleet Wall Latency (ms, lower is better)</figcaption>
+          <div id="chart-fleet-wall" class="chart-box"></div>
+        </figure>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="fleet-caption" class="table-wrapper card">
+        <table id="fleet-table">
+          <caption id="fleet-caption">Concurrent session sweep: alien-harness (N=1..100) vs dsh (measured sweeps + linear N=100 note)</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-type="text"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">System</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">N</button></th>
+              <th scope="col" data-type="text">Pass</th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">Fleet Wall (ms)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">p50 (ms)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">p95 (ms)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">p99 (ms)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">Agg Peak RSS (MiB)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">RSS / Sess (MiB)</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">Sessions/s</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">Hit %</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="fleet-table" command="--sort" aria-description="Sortable">Busts</button></th>
+              <th scope="col" data-type="text">Reasoning</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-tbody"></tbody>
+        </table>
+      </div>
+      <p id="fleet-note" class="footnote"></p>
+    </section>
+
+    <section id="ranking" class="section">
+      <div class="section-head">
+        <h2>21-System Overall Ranking (20 Competitors)</h2>
+        <div class="pill-bar" role="group" aria-label="Filter systems">
+          <button type="button" class="pill active" data-cohort="all">All (21)</button>
+          <button type="button" class="pill" data-cohort="measured_local">Measured Local (2)</button>
+          <button type="button" class="pill" data-cohort="Cohort A">Cohort A (10)</button>
+          <button type="button" class="pill" data-cohort="Cohort B">Cohort B (10)</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="ranking-caption" class="table-wrapper card">
+        <table id="ranking-table">
+          <caption id="ranking-caption">Weighted grand total (/100.0) across 6 pillars (exact 100.0% weight sum)</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">Rank</button></th>
+              <th scope="col" data-type="text"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">Harness</button></th>
+              <th scope="col" data-type="text">Evidence</th>
+              <th scope="col" data-type="text">Cohort</th>
+              <th scope="col" data-type="number" aria-sort="descending"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">Total</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P1</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P2</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P3</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P4</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P5</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">P6</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">Min Axis</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="ranking-table" command="--sort" aria-description="Sortable">Spread</button></th>
+            </tr>
+          </thead>
+          <tbody id="ranking-tbody"></tbody>
+        </table>
+      </div>
+      <div class="sub-head">
+        <h3>Top-3 Strengths &amp; Pure-Alien Add-On Inspiration (All 20 Competitors)</h3>
+        <input id="comp-search" type="search" class="search-input" placeholder="Filter competitors..." aria-label="Filter competitors">
+      </div>
+      <div id="strengths-grid" class="strengths-grid"></div>
+    </section>
+
+    <section id="pillars" class="section">
+      <div class="section-head">
+        <h2>Pillar &amp; Balance Progression</h2>
+        <p class="muted">Evolution from Baseline v0.8.0 through Wave 1, Wave 2, and Wave 3 (+ native codegraph on db.graph).</p>
+      </div>
+      <div class="chart-grid">
+        <figure class="card chart-card">
+          <figcaption>6-Pillar Scores: alien-harness Waves vs Top Cohort A &amp; B</figcaption>
+          <div id="chart-pillars" class="chart-box"></div>
+        </figure>
+        <figure class="card chart-card">
+          <figcaption>Grand Total &amp; Axis Balance Convergence</figcaption>
+          <div id="chart-progression" class="chart-box"></div>
+        </figure>
+      </div>
+    </section>
+
+    <section id="matrix" class="section">
+      <div class="section-head">
+        <h2>Full 30-Axis Weighted Matrix (Top Systems)</h2>
+        <div id="pillar-pills" class="pill-bar" role="group" aria-label="Filter by pillar"></div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="matrix-caption" class="table-wrapper card matrix-wrap">
+        <table id="matrix-table">
+          <caption id="matrix-caption">30 weighted axes (each 0-100, exact sum = 100.0%)</caption>
+          <thead id="matrix-thead"></thead>
+          <tbody id="matrix-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="embabel" class="section">
+      <div class="section-head">
+        <h2>embabel-agent Field Trial &amp; Live <code>/graph</code> RPC</h2>
+        <p class="muted">Head-to-head measured runs against deepseek-harness (dsh) on a real Kotlin/Maven repository (2,498 files, 37 MiB).</p>
+      </div>
+      <div class="split-grid">
+        <div tabindex="0" role="region" aria-labelledby="emb-caption" class="table-wrapper card">
+          <table id="emb-table">
+            <caption id="emb-caption">Workloads W1 (multi-tool + parallel 3-read + edit) and W2 (20-file Kotlin review)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Workload</th>
+                <th scope="col">Harness</th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">Wall (ms)</button></th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">par3 (ms)</button></th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">RSS (MiB)</button></th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">T1 tok</button></th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">Hit %</button></th>
+                <th scope="col" data-type="number"><button type="button" commandfor="emb-table" command="--sort" aria-description="Sortable">Chat USD</button></th>
+              </tr>
+            </thead>
+            <tbody id="emb-tbody"></tbody>
+          </table>
+        </div>
+        <div tabindex="0" role="region" aria-labelledby="graph-caption" class="table-wrapper card">
+          <table id="graph-table">
+            <caption id="graph-caption">Cold-process live /graph RPC commands (256-file window)</caption>
+            <thead>
+              <tr>
+                <th scope="col">Command</th>
+                <th scope="col">Wall (ms)</th>
+                <th scope="col">Peak RSS (MiB)</th>
+                <th scope="col">Bytes</th>
+                <th scope="col">Summary</th>
+              </tr>
+            </thead>
+            <tbody id="graph-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="pit" class="section">
+      <div class="section-head">
+        <h2>Mutation Testing: 10/10 Pure Leaf Libraries (<code>alien-pit v0.3.0</code>)</h2>
+        <p id="pit-subtitle" class="muted"></p>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="pit-caption" class="table-wrapper card">
+        <table id="pit-table">
+          <caption id="pit-caption">All pure --caps none leaf libraries gated at &ge; 9000 bps with 0 unviable mutants</caption>
+          <thead>
+            <tr>
+              <th scope="col" data-type="text"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Library</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Total</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Killed</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Timeout</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Survived</button></th>
+              <th scope="col" data-type="number"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Unviable</button></th>
+              <th scope="col" data-type="number" aria-sort="descending"><button type="button" commandfor="pit-table" command="--sort" aria-description="Sortable">Score %</button></th>
+            </tr>
+          </thead>
+          <tbody id="pit-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p id="disclosure-text"></p>
+      <p class="muted">
+        Source data: <code>data.json</code> generated programmatically from local benchmark runs.
+        Built with semantic HTML, accessible sortable/responsive tables, and system-first light/dark theming.
+      </p>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

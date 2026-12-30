@@ -1,0 +1,3645 @@
+{
+  "generated_utc": "2026-12-30T15:09:41Z",
+  "alien_sha": "039af015db",
+  "alien_harness_sha": "47f17e4c30",
+  "binary_bytes": 6971256,
+  "binary_mib": 6.65,
+  "cold_start": {
+    "median_ms": 2.681,
+    "min_ms": 2.316,
+    "max_ms": 3.485,
+    "samples": 10,
+    "version_str": "alien-harness 0.8.0"
+  },
+  "total_weight_pct": 100.0,
+  "pillars": [
+    {
+      "id": "P1",
+      "name": "Governance & Core Principles",
+      "weight_pct": 16.0
+    },
+    {
+      "id": "P2",
+      "name": "Runtime Speed & Memory Footprint",
+      "weight_pct": 20.0
+    },
+    {
+      "id": "P3",
+      "name": "LLM Wire, Cache & Token Economics",
+      "weight_pct": 18.0
+    },
+    {
+      "id": "P4",
+      "name": "Coding Tools, Repo Intel & Edit Precision",
+      "weight_pct": 16.0
+    },
+    {
+      "id": "P5",
+      "name": "Multi-Agent Supervision, Protocols & Extensibility",
+      "weight_pct": 15.0
+    },
+    {
+      "id": "P6",
+      "name": "Security Sandbox, Testing Rigor & Quality",
+      "weight_pct": 15.0
+    }
+  ],
+  "axes": [
+    {
+      "id": "A01",
+      "pillar": "P1",
+      "name": "Root WHY & Purpose-Anchored System Prompt",
+      "weight_pct": 3.5,
+      "criterion": "Anchor intent before execution"
+    },
+    {
+      "id": "A02",
+      "pillar": "P1",
+      "name": "SKY Truthfulness & Evidence vs Inference Labeling",
+      "weight_pct": 3.5,
+      "criterion": "Evidence only, no fabrication, label inferences"
+    },
+    {
+      "id": "A03",
+      "pillar": "P1",
+      "name": "2-Tier Consciousness (Immutable Core + Reflective Self-Audit)",
+      "weight_pct": 3.5,
+      "criterion": "Reversible=act, irreversible/Owner-boundary=stop & ask"
+    },
+    {
+      "id": "A04",
+      "pillar": "P1",
+      "name": "3-Layer Filter (Actor Anchor, Injection Guard, Privacy)",
+      "weight_pct": 3.0,
+      "criterion": "Owner anchor, prompt-injection defense, least-privilege"
+    },
+    {
+      "id": "A05",
+      "pillar": "P1",
+      "name": "SSOT Versioning, Hash & Subagent/MCP Inheritance",
+      "weight_pct": 2.5,
+      "criterion": "Single source of truth feeding prompt (pre-cache-breakpoint) + MCP/subagents + hash"
+    },
+    {
+      "id": "A06",
+      "pillar": "P2",
+      "name": "Cold Start Latency",
+      "weight_pct": 5.0,
+      "criterion": "Process startup to ready prompt/RPC loop"
+    },
+    {
+      "id": "A07",
+      "pillar": "P2",
+      "name": "Peak RSS & Multi-Session Fleet Density",
+      "weight_pct": 5.0,
+      "criterion": "Single-session peak RSS and N-session memory scaling"
+    },
+    {
+      "id": "A08",
+      "pillar": "P2",
+      "name": "Tool-Call Dispatch & Parallel Read/IO Throughput",
+      "weight_pct": 4.0,
+      "criterion": "Wall-clock span per turn and concurrent read-only tool fan-out"
+    },
+    {
+      "id": "A09",
+      "pillar": "P2",
+      "name": "Embedded Persistence, WAL Durability & Fast FTS/Recall",
+      "weight_pct": 3.0,
+      "criterion": "Durable crash recovery, WAL latency, BM25/vector lookup speed"
+    },
+    {
+      "id": "A10",
+      "pillar": "P2",
+      "name": "Binary Footprint & Zero-Runtime Dependency Purity",
+      "weight_pct": 3.0,
+      "criterion": "Standalone artifact size and external runtime requirements"
+    },
+    {
+      "id": "A11",
+      "pillar": "P3",
+      "name": "Multi-Provider Native Wire & Reasoning/Signature Replay",
+      "weight_pct": 4.0,
+      "criterion": "Anthropic/OpenAI/Responses/Gemini/Ollama SSE + exact thinking/sig replay"
+    },
+    {
+      "id": "A12",
+      "pillar": "P3",
+      "name": "Prefix Prompt-Cache Hit Rate & Zero-Bust Discipline",
+      "weight_pct": 4.5,
+      "criterion": "Stable prefix before cache breakpoint, 0 busts across 25-50 rounds"
+    },
+    {
+      "id": "A13",
+      "pillar": "P3",
+      "name": "Turn-1 System & Tool Schema Token Compactness",
+      "weight_pct": 3.5,
+      "criterion": "Baseline prompt overhead before user task tokens"
+    },
+    {
+      "id": "A14",
+      "pillar": "P3",
+      "name": "Micro-Compaction, Smart Truncation & Artifact Pointers",
+      "weight_pct": 3.0,
+      "criterion": "Token-bounded tool outputs with spill-to-disk pointers and lossless compaction"
+    },
+    {
+      "id": "A15",
+      "pillar": "P3",
+      "name": "Cost Ledger, Hard Budget Ceiling & AIMD 429 Failover",
+      "weight_pct": 3.0,
+      "criterion": "Exact per-turn cost accounting, hard abort ceiling, adaptive rate-limit recovery"
+    },
+    {
+      "id": "A16",
+      "pillar": "P4",
+      "name": "Multi-File Structured Patch & Atomic Dry-Run",
+      "weight_pct": 4.0,
+      "criterion": "Structured apply_patch (add/update/delete/move) with rollback on partial failure"
+    },
+    {
+      "id": "A17",
+      "pillar": "P4",
+      "name": "File-Read Freshness Tracking & Stale-Edit Prevention",
+      "weight_pct": 2.5,
+      "criterion": "Hash/mtime check before mutating to prevent overwriting concurrent changes"
+    },
+    {
+      "id": "A18",
+      "pillar": "P4",
+      "name": "Repo Map, Multi-Language Symbol Ranking & Token Budget",
+      "weight_pct": 4.0,
+      "criterion": "O(N) symbol extraction + reference ranking packed into strict token budget"
+    },
+    {
+      "id": "A19",
+      "pillar": "P4",
+      "name": "Post-Edit Lint/Test/LSP Diagnostics & Self-Repair",
+      "weight_pct": 3.0,
+      "criterion": "Automated compiler/linter/LSP diagnostics fed back immediately after edits"
+    },
+    {
+      "id": "A20",
+      "pillar": "P4",
+      "name": "ACI Ergonomics, Fuzzy Matching & Large-Repo Incremental Index",
+      "weight_pct": 2.5,
+      "criterion": "Agent-Computer Interface clarity, fuzzy match tolerance, 2500+ file indexing"
+    },
+    {
+      "id": "A21",
+      "pillar": "P5",
+      "name": "Supervised Subagents, CoW Branches & Git Worktrees",
+      "weight_pct": 3.5,
+      "criterion": "Isolated parallel workers, crash recovery, worktree conflict-checked merges"
+    },
+    {
+      "id": "A22",
+      "pillar": "P5",
+      "name": "Protocols (JSONL RPC, Durable ACP, MCP Client)",
+      "weight_pct": 3.0,
+      "criterion": "Standardized machine integration, cross-restart session/load, MCP tool discovery"
+    },
+    {
+      "id": "A23",
+      "pillar": "P5",
+      "name": "Tree Session DAG Navigation, Checkpointing & Rollback",
+      "weight_pct": 3.0,
+      "criterion": "Non-linear branching, snapshot checkpoints, instant workspace/chat restore"
+    },
+    {
+      "id": "A24",
+      "pillar": "P5",
+      "name": "Declarative Recipes, Lifecycle Hooks & Path Microagents",
+      "weight_pct": 3.0,
+      "criterion": "Reusable workflows, Pre/PostToolUse hooks, @file expansion, path-scoped rules"
+    },
+    {
+      "id": "A25",
+      "pillar": "P5",
+      "name": "Architect/Editor Dual-Model Mode, Checklist & Personas",
+      "weight_pct": 2.5,
+      "criterion": "Plan/Act/Architect/Review separation, dual-model handoff, structured task tracking"
+    },
+    {
+      "id": "A26",
+      "pillar": "P6",
+      "name": "OS-Native Kernel Sandbox & SSRF Defense",
+      "weight_pct": 4.0,
+      "criterion": "Landlock/seccomp-BPF/bwrap/Seatbelt + DNS-pinned SSRF guard + zero-C/Py helper"
+    },
+    {
+      "id": "A27",
+      "pillar": "P6",
+      "name": "Granular Glob Permissions, Approval Presets & Policy Engine",
+      "weight_pct": 3.0,
+      "criterion": "allow/ask/deny glob rules, approval presets, mode-bound tool gating"
+    },
+    {
+      "id": "A28",
+      "pillar": "P6",
+      "name": "Doom-Loop / Oscillation Breaker & Runaway Guardrails",
+      "weight_pct": 2.5,
+      "criterion": "Detects repeated identical/A-B-A-B tool calls and stalls before token burn"
+    },
+    {
+      "id": "A29",
+      "pillar": "P6",
+      "name": "Verification, Mutation Testing & Memory-Pressure Resilience",
+      "weight_pct": 3.0,
+      "criterion": "Unit/E2E/self-tests, mutation kill rate >=90%, bounded GC/heap operation"
+    },
+    {
+      "id": "A30",
+      "pillar": "P6",
+      "name": "Adversarial Red-Team Suite, Trajectory Eval & Multimodal Safety",
+      "weight_pct": 2.5,
+      "criterion": "Prompt-injection/escape red-team suite, trajectory scoring, raster magic-byte checks"
+    }
+  ],
+  "progression": {
+    "baseline_v08": {
+      "grand_total_100": 64.2,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 4.175,
+          "pillar_score_100": 26.09,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 19.51,
+          "pillar_score_100": 97.55,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 14.955,
+          "pillar_score_100": 83.08,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 6.58,
+          "pillar_score_100": 41.12,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 9.995,
+          "pillar_score_100": 66.63,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 8.985,
+          "pillar_score_100": 59.9,
+          "max_points": 15.0
+        }
+      },
+      "balance": {
+        "min_axis": 20,
+        "min_axis_ids": [
+          "A03",
+          "A05"
+        ],
+        "max_axis": 99,
+        "mean_axis": 61.07,
+        "std_dev_axes": 28.73,
+        "min_pillar": 26.09,
+        "max_pillar": 97.55,
+        "pillar_spread": 71.46
+      }
+    },
+    "wave1_intensive": {
+      "grand_total_100": 90.7,
+      "delta_vs_base": 26.5,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 14.14,
+          "pillar_score_100": 88.38,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 19.58,
+          "pillar_score_100": 97.9,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 16.525,
+          "pillar_score_100": 91.81,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 13.37,
+          "pillar_score_100": 83.56,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 13.1,
+          "pillar_score_100": 87.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 13.98,
+          "pillar_score_100": 93.2,
+          "max_points": 15.0
+        }
+      },
+      "balance": {
+        "min_axis": 72,
+        "min_axis_ids": [
+          "A19"
+        ],
+        "max_axis": 99,
+        "mean_axis": 90.17,
+        "std_dev_axes": 5.69,
+        "min_pillar": 83.56,
+        "max_pillar": 97.9,
+        "pillar_spread": 14.34
+      }
+    },
+    "wave2_balanced": {
+      "grand_total_100": 92.34,
+      "delta_vs_w1": 1.64,
+      "delta_vs_base": 28.14,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 14.415,
+          "pillar_score_100": 90.09,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 19.66,
+          "pillar_score_100": 98.3,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 16.75,
+          "pillar_score_100": 93.06,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 14.0,
+          "pillar_score_100": 87.5,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 13.4,
+          "pillar_score_100": 89.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 14.115,
+          "pillar_score_100": 94.1,
+          "max_points": 15.0
+        }
+      },
+      "balance": {
+        "min_axis": 86,
+        "min_axis_ids": [
+          "A18",
+          "A25"
+        ],
+        "max_axis": 99,
+        "mean_axis": 92.0,
+        "std_dev_axes": 3.88,
+        "min_pillar": 87.5,
+        "max_pillar": 98.3,
+        "pillar_spread": 10.8
+      }
+    },
+    "wave3_codegraph": {
+      "rank_of_21": 1,
+      "grand_total_100": 92.63,
+      "delta_vs_w2": 0.29,
+      "delta_vs_base": 28.43,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 14.415,
+          "pillar_score_100": 90.09,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 19.66,
+          "pillar_score_100": 98.3,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 16.715,
+          "pillar_score_100": 92.86,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 14.265,
+          "pillar_score_100": 89.16,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 13.4,
+          "pillar_score_100": 89.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 14.17,
+          "pillar_score_100": 94.47,
+          "max_points": 15.0
+        }
+      },
+      "balance": {
+        "min_axis": 86,
+        "min_axis_ids": [
+          "A25"
+        ],
+        "max_axis": 99,
+        "mean_axis": 92.27,
+        "std_dev_axes": 3.77,
+        "min_pillar": 89.16,
+        "max_pillar": 98.3,
+        "pillar_spread": 9.14
+      }
+    }
+  },
+  "pit": {
+    "libraries": [
+      {
+        "file": "src/alien_harness/llm_cost.aln",
+        "test": "tests/pit_unit_test.aln",
+        "total": 490,
+        "killed": 459,
+        "timeout": 6,
+        "survived": 25,
+        "unviable": 0,
+        "score_pct": 94.89
+      },
+      {
+        "file": "src/alien_harness/principles.aln",
+        "test": "tests/pit_gov_test.aln",
+        "total": 153,
+        "killed": 146,
+        "timeout": 2,
+        "survived": 5,
+        "unviable": 0,
+        "score_pct": 96.73
+      },
+      {
+        "file": "src/alien_harness/policy_engine.aln",
+        "test": "tests/pit_gov_test.aln",
+        "total": 203,
+        "killed": 191,
+        "timeout": 8,
+        "survived": 4,
+        "unviable": 0,
+        "score_pct": 98.02
+      },
+      {
+        "file": "src/alien_harness/repo_map.aln",
+        "test": "tests/pit_intel_test.aln",
+        "total": 293,
+        "killed": 253,
+        "timeout": 13,
+        "survived": 27,
+        "unviable": 0,
+        "score_pct": 90.78
+      },
+      {
+        "file": "src/alien_harness/patch_engine.aln",
+        "test": "tests/pit_intel_test.aln",
+        "total": 281,
+        "killed": 250,
+        "timeout": 16,
+        "survived": 15,
+        "unviable": 0,
+        "score_pct": 94.66
+      },
+      {
+        "file": "src/alien_harness/loop_guard.aln",
+        "test": "tests/pit_flow_test.aln",
+        "total": 200,
+        "killed": 177,
+        "timeout": 4,
+        "survived": 19,
+        "unviable": 0,
+        "score_pct": 90.5
+      },
+      {
+        "file": "src/alien_harness/workflow_ext.aln",
+        "test": "tests/pit_flow_test.aln",
+        "total": 299,
+        "killed": 259,
+        "timeout": 11,
+        "survived": 29,
+        "unviable": 0,
+        "score_pct": 90.3
+      },
+      {
+        "file": "src/alien_harness/evidence_gate.aln",
+        "test": "tests/pit_evidence_test.aln",
+        "total": 89,
+        "killed": 67,
+        "timeout": 14,
+        "survived": 8,
+        "unviable": 0,
+        "score_pct": 91.01
+      },
+      {
+        "file": "src/alien_harness/diag_engine.aln",
+        "test": "tests/pit_diag_test.aln",
+        "total": 384,
+        "killed": 332,
+        "timeout": 14,
+        "survived": 38,
+        "unviable": 0,
+        "score_pct": 90.1
+      },
+      {
+        "file": "src/alien_harness/codegraph.aln",
+        "test": "tests/pit_codegraph_test.aln",
+        "total": 287,
+        "killed": 245,
+        "timeout": 15,
+        "survived": 27,
+        "unviable": 0,
+        "score_pct": 90.59
+      }
+    ],
+    "total_mutants": 2679,
+    "killed": 2379,
+    "timeout": 103,
+    "survived": 197,
+    "unviable": 0,
+    "weighted_score_pct": 92.65,
+    "weighted_score_bps": 9265
+  },
+  "systems": [
+    {
+      "rank": 1,
+      "id": "alien-harness-v08-wave3",
+      "name": "alien-harness (v0.8.0+wave2+codegraph)",
+      "cohort": "Target",
+      "vendor": "alienlang (pure .aln)",
+      "evidence_kind": "measured_local",
+      "grand_total_100": 92.63,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 14.415,
+          "pillar_score_100": 90.09,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 19.66,
+          "pillar_score_100": 98.3,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 16.715,
+          "pillar_score_100": 92.86,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 14.265,
+          "pillar_score_100": 89.16,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 13.4,
+          "pillar_score_100": 89.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 14.17,
+          "pillar_score_100": 94.47,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 90,
+        "A02": 91,
+        "A03": 88,
+        "A04": 90,
+        "A05": 92,
+        "A06": 99,
+        "A07": 99,
+        "A08": 97,
+        "A09": 97,
+        "A10": 99,
+        "A11": 96,
+        "A12": 94,
+        "A13": 91,
+        "A14": 90,
+        "A15": 92,
+        "A16": 88,
+        "A17": 88,
+        "A18": 92,
+        "A19": 88,
+        "A20": 89,
+        "A21": 90,
+        "A22": 92,
+        "A23": 90,
+        "A24": 88,
+        "A25": 86,
+        "A26": 94,
+        "A27": 94,
+        "A28": 90,
+        "A29": 98,
+        "A30": 96
+      },
+      "balance": {
+        "min_axis": 86,
+        "min_axis_ids": [
+          "A25"
+        ],
+        "max_axis": 99,
+        "mean_axis": 92.27,
+        "std_dev_axes": 3.77,
+        "min_pillar": 89.16,
+        "max_pillar": 98.3,
+        "pillar_spread": 9.14
+      },
+      "top3_strengths": [
+        "100% pure-Alien native binary (6.65 MiB, 2.681 ms cold start, 13.59-14.59 MiB RSS on W1/W2/graph, 0 cache busts, 100% r+sig replay)",
+        "10/10 pure leaf libs >=9000 bps on alien-pit v0.3.0 (92.65% weighted, 2,679 mutants, 0 unviable) + 22/22 red-team checks",
+        "Embedded Core Principles v1.0 SSOT (principles/evidence_gate) + pure-Alien codegraph (cycles/smells/blast-radius/context in 43-45 ms)"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 2,
+      "id": "codex-cli",
+      "name": "Codex CLI",
+      "cohort": "Cohort A",
+      "vendor": "OpenAI",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 71.19,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.875,
+          "pillar_score_100": 55.47,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 14.88,
+          "pillar_score_100": 74.4,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.81,
+          "pillar_score_100": 76.72,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.73,
+          "pillar_score_100": 73.31,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 9.87,
+          "pillar_score_100": 65.8,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 12.03,
+          "pillar_score_100": 80.2,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 55,
+        "A02": 52,
+        "A03": 52,
+        "A04": 62,
+        "A05": 58,
+        "A06": 84,
+        "A07": 82,
+        "A08": 76,
+        "A09": 40,
+        "A10": 78,
+        "A11": 80,
+        "A12": 82,
+        "A13": 76,
+        "A14": 74,
+        "A15": 68,
+        "A16": 92,
+        "A17": 72,
+        "A18": 58,
+        "A19": 66,
+        "A20": 78,
+        "A21": 68,
+        "A22": 74,
+        "A23": 52,
+        "A24": 72,
+        "A25": 62,
+        "A26": 90,
+        "A27": 88,
+        "A28": 64,
+        "A29": 78,
+        "A30": 74
+      },
+      "balance": {
+        "min_axis": 40,
+        "min_axis_ids": [
+          "A09"
+        ],
+        "max_axis": 92,
+        "mean_axis": 70.23,
+        "std_dev_axes": 12.49,
+        "min_pillar": 55.47,
+        "max_pillar": 80.2,
+        "pillar_spread": 24.73
+      },
+      "top3_strengths": [
+        "Structured Multi-File apply_patch (Add/Update/Delete)",
+        "Approval Presets (suggest/on-request/auto-edit/never)",
+        "AGENTS.md Layered Discovery with 32 KiB Cap"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 3,
+      "id": "factory_droid",
+      "name": "Factory Droid",
+      "cohort": "Cohort B",
+      "vendor": "Factory",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 70.84,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 9.22,
+          "pillar_score_100": 57.62,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 12.3,
+          "pillar_score_100": 61.5,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.77,
+          "pillar_score_100": 76.5,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.01,
+          "pillar_score_100": 75.06,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 12.39,
+          "pillar_score_100": 82.6,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.15,
+          "pillar_score_100": 74.33,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 56,
+        "A02": 56,
+        "A03": 52,
+        "A04": 66,
+        "A05": 60,
+        "A06": 64,
+        "A07": 58,
+        "A08": 74,
+        "A09": 54,
+        "A10": 54,
+        "A11": 80,
+        "A12": 80,
+        "A13": 74,
+        "A14": 76,
+        "A15": 70,
+        "A16": 80,
+        "A17": 72,
+        "A18": 68,
+        "A19": 78,
+        "A20": 78,
+        "A21": 88,
+        "A22": 82,
+        "A23": 74,
+        "A24": 86,
+        "A25": 82,
+        "A26": 74,
+        "A27": 84,
+        "A28": 66,
+        "A29": 74,
+        "A30": 72
+      },
+      "balance": {
+        "min_axis": 52,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 88,
+        "mean_axis": 71.07,
+        "std_dev_axes": 10.21,
+        "min_pillar": 57.62,
+        "max_pillar": 82.6,
+        "pillar_spread": 24.98
+      },
+      "top3_strengths": [
+        "Missions orchestrating parallel specialized workers inside isolated native Git worktrees (interactive and droid exec CI)",
+        "Spec Mode generating explicit reviewable plans before mutating code, anchored by repository AGENTS.md",
+        "Lifecycle hooks (incl. SubagentStop) where exit code 2 blocks operations and pipes stderr back for self-correction"
+      ],
+      "addon_ideas": [
+        "SubagentStop verification hook enforcing checks/evidence before accepting any subagent completion",
+        "Structured exit-code-2 hook feedback contract piping stderr into tool-result self-repair context",
+        "Mission manifest runner executing ordered DAG sub-tasks across isolated git worktrees with merge gating"
+      ]
+    },
+    {
+      "rank": 4,
+      "id": "claude-code",
+      "name": "Claude Code",
+      "cohort": "Cohort A",
+      "vendor": "Anthropic",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 70.73,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 9.54,
+          "pillar_score_100": 59.62,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 10.67,
+          "pillar_score_100": 53.35,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 14.69,
+          "pillar_score_100": 81.61,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.98,
+          "pillar_score_100": 74.88,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.9,
+          "pillar_score_100": 79.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.95,
+          "pillar_score_100": 79.67,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 62,
+        "A02": 58,
+        "A03": 55,
+        "A04": 68,
+        "A05": 55,
+        "A06": 52,
+        "A07": 48,
+        "A08": 72,
+        "A09": 45,
+        "A10": 48,
+        "A11": 82,
+        "A12": 92,
+        "A13": 74,
+        "A14": 84,
+        "A15": 72,
+        "A16": 78,
+        "A17": 82,
+        "A18": 62,
+        "A19": 76,
+        "A20": 82,
+        "A21": 82,
+        "A22": 80,
+        "A23": 68,
+        "A24": 88,
+        "A25": 78,
+        "A26": 82,
+        "A27": 88,
+        "A28": 72,
+        "A29": 76,
+        "A30": 78
+      },
+      "balance": {
+        "min_axis": 45,
+        "min_axis_ids": [
+          "A09"
+        ],
+        "max_axis": 92,
+        "mean_axis": 71.3,
+        "std_dev_axes": 12.96,
+        "min_pillar": 53.35,
+        "max_pillar": 81.61,
+        "pillar_spread": 28.26
+      },
+      "top3_strengths": [
+        "CLAUDE.md Hierarchical Context & Auto-Memory",
+        "Plan Mode Read-Only Exploration Gate",
+        "PreToolUse / PostToolUse Deterministic Hooks"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 5,
+      "id": "github_copilot",
+      "name": "GitHub Copilot Coding Agent / CLI",
+      "cohort": "Cohort B",
+      "vendor": "GitHub / Microsoft",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 68.65,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.92,
+          "pillar_score_100": 55.75,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 11.54,
+          "pillar_score_100": 57.7,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.33,
+          "pillar_score_100": 74.06,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.72,
+          "pillar_score_100": 73.25,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.4,
+          "pillar_score_100": 76.0,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.74,
+          "pillar_score_100": 78.27,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 50,
+        "A02": 54,
+        "A03": 48,
+        "A04": 70,
+        "A05": 60,
+        "A06": 58,
+        "A07": 54,
+        "A08": 72,
+        "A09": 50,
+        "A10": 52,
+        "A11": 80,
+        "A12": 80,
+        "A13": 70,
+        "A14": 72,
+        "A15": 64,
+        "A16": 78,
+        "A17": 72,
+        "A18": 64,
+        "A19": 78,
+        "A20": 76,
+        "A21": 78,
+        "A22": 84,
+        "A23": 72,
+        "A24": 78,
+        "A25": 66,
+        "A26": 90,
+        "A27": 86,
+        "A28": 62,
+        "A29": 72,
+        "A30": 74
+      },
+      "balance": {
+        "min_axis": 48,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 90,
+        "mean_axis": 68.8,
+        "std_dev_axes": 11.33,
+        "min_pillar": 55.75,
+        "max_pillar": 78.27,
+        "pillar_spread": 22.52
+      },
+      "top3_strengths": [
+        "Enterprise Agent Firewall + MXC local/cloud sandboxing with failIfUnavailable, allowBypass:false, and sandboxMcpServers enforcement",
+        "Diagnostic /sandbox policy view and structured firewall block warnings injected directly into PR/CLI logs",
+        "Unified copilot CLI subcommands (mcp, lsp, skill, instruction) with non-interactive active-layer inspection"
+      ],
+      "addon_ideas": [
+        "Outbound host allowlist firewall mode for web_fetch/bash with structured block diagnostics logged to transcript",
+        "Non-interactive /policy inspect and /instruction inspect commands listing active rule layers in order",
+        "Optional sandboxMcpServers flag forcing discovered stdio MCP servers under the same OS sandbox policy"
+      ]
+    },
+    {
+      "rank": 6,
+      "id": "opencode",
+      "name": "OpenCode",
+      "cohort": "Cohort A",
+      "vendor": "Anomaly / SST",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 68.36,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.01,
+          "pillar_score_100": 43.81,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 12.78,
+          "pillar_score_100": 63.9,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 14.15,
+          "pillar_score_100": 78.61,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.17,
+          "pillar_score_100": 76.06,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.23,
+          "pillar_score_100": 74.87,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.02,
+          "pillar_score_100": 73.47,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 42,
+        "A02": 46,
+        "A03": 38,
+        "A04": 50,
+        "A05": 44,
+        "A06": 68,
+        "A07": 64,
+        "A08": 72,
+        "A09": 48,
+        "A10": 62,
+        "A11": 84,
+        "A12": 82,
+        "A13": 76,
+        "A14": 76,
+        "A15": 72,
+        "A16": 78,
+        "A17": 76,
+        "A18": 64,
+        "A19": 88,
+        "A20": 78,
+        "A21": 74,
+        "A22": 80,
+        "A23": 74,
+        "A24": 74,
+        "A25": 72,
+        "A26": 66,
+        "A27": 86,
+        "A28": 86,
+        "A29": 70,
+        "A30": 62
+      },
+      "balance": {
+        "min_axis": 38,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 88,
+        "mean_axis": 68.4,
+        "std_dev_axes": 13.73,
+        "min_pillar": 43.81,
+        "max_pillar": 78.61,
+        "pillar_spread": 34.8
+      },
+      "top3_strengths": [
+        "Glob-Pattern Tool Permissions (allow/ask/deny)",
+        "Doom-Loop / A-B-A-B Oscillation Breaker",
+        "Post-Edit Diagnostics Feedback (compiler/LSP bridge)"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 7,
+      "id": "augment_auggie",
+      "name": "Augment Code / Auggie CLI",
+      "cohort": "Cohort B",
+      "vendor": "Augment Code",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 68.23,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.27,
+          "pillar_score_100": 51.69,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 11.96,
+          "pillar_score_100": 59.8,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.33,
+          "pillar_score_100": 74.06,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.67,
+          "pillar_score_100": 79.19,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.9,
+          "pillar_score_100": 79.33,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 10.1,
+          "pillar_score_100": 67.33,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 50,
+        "A02": 52,
+        "A03": 46,
+        "A04": 58,
+        "A05": 54,
+        "A06": 60,
+        "A07": 54,
+        "A08": 74,
+        "A09": 62,
+        "A10": 48,
+        "A11": 76,
+        "A12": 78,
+        "A13": 72,
+        "A14": 78,
+        "A15": 64,
+        "A16": 76,
+        "A17": 70,
+        "A18": 88,
+        "A19": 72,
+        "A20": 88,
+        "A21": 78,
+        "A22": 84,
+        "A23": 82,
+        "A24": 78,
+        "A25": 74,
+        "A26": 66,
+        "A27": 74,
+        "A28": 64,
+        "A29": 68,
+        "A30": 64
+      },
+      "balance": {
+        "min_axis": 46,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 88,
+        "mean_axis": 68.4,
+        "std_dev_axes": 11.59,
+        "min_pillar": 51.69,
+        "max_pillar": 79.33,
+        "pillar_spread": 27.64
+      },
+      "top3_strengths": [
+        "Semantic dependency-graph Context Engine scaling to 400K+ files and exported as a reusable MCP server (query_codebase)",
+        "Auggie 1.x /tree session branching, session export/import, git worktree tracking, and automatic compaction",
+        "Custom tool-restricted subagents (reviewer, test gen, API designer) plus agentskills.io-compatible Markdown skills"
+      ],
+      "addon_ideas": [
+        "Expose alien-harness repo_map + codegraph + BM25 index as a standalone MCP server (query_codebase tool)",
+        "Deterministic session export/import bundle (JSONL + hash) compatible with /tree DAG replay",
+        "Declarative custom subagent YAML/sexp specs with strict per-subagent tool allowlists"
+      ]
+    },
+    {
+      "rank": 8,
+      "id": "cursor_agent",
+      "name": "Cursor Agent / CLI",
+      "cohort": "Cohort B",
+      "vendor": "Anysphere",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 67.74,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.59,
+          "pillar_score_100": 53.69,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 10.3,
+          "pillar_score_100": 51.5,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.69,
+          "pillar_score_100": 76.06,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.29,
+          "pillar_score_100": 76.81,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.97,
+          "pillar_score_100": 79.8,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 10.9,
+          "pillar_score_100": 72.67,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 52,
+        "A02": 50,
+        "A03": 50,
+        "A04": 64,
+        "A05": 54,
+        "A06": 50,
+        "A07": 44,
+        "A08": 74,
+        "A09": 46,
+        "A10": 42,
+        "A11": 84,
+        "A12": 82,
+        "A13": 68,
+        "A14": 74,
+        "A15": 68,
+        "A16": 80,
+        "A17": 76,
+        "A18": 70,
+        "A19": 78,
+        "A20": 82,
+        "A21": 82,
+        "A22": 78,
+        "A23": 78,
+        "A24": 84,
+        "A25": 76,
+        "A26": 80,
+        "A27": 82,
+        "A28": 62,
+        "A29": 68,
+        "A30": 66
+      },
+      "balance": {
+        "min_axis": 42,
+        "min_axis_ids": [
+          "A10"
+        ],
+        "max_axis": 84,
+        "mean_axis": 68.13,
+        "std_dev_axes": 13.3,
+        "min_pillar": 51.5,
+        "max_pillar": 79.8,
+        "pillar_spread": 28.3
+      },
+      "top3_strengths": [
+        "Cross-platform native sandboxing (macOS/Linux/WSL) locking writes to worktrees/config dirs with outbound domain allowlists",
+        "Lifecycle hooks evaluating shell commands, file I/O, and MCP calls pre-execution to block unauthorized ops and secret leaks",
+        "Seamless Plan Mode + Cloud Background Agents running async in isolated VMs with logs/video and PR handoff"
+      ],
+      "addon_ideas": [
+        "Pre-tool hook policy gate with exit-code denial feedback piping stderr back into the agent turn",
+        "Out-of-process async Cloud/VM worker adapter exposing PR status + execution log artifact pointers",
+        "Scoped .cursor/rules-style glob frontmatter loader reusing policy_engine glob-match-p"
+      ]
+    },
+    {
+      "rank": 9,
+      "id": "kiro_aws",
+      "name": "Kiro / Amazon Q Developer CLI",
+      "cohort": "Cohort B",
+      "vendor": "AWS",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 66.76,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 9.63,
+          "pillar_score_100": 60.19,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 11.68,
+          "pillar_score_100": 58.4,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.64,
+          "pillar_score_100": 70.22,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.15,
+          "pillar_score_100": 69.69,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.4,
+          "pillar_score_100": 76.0,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 10.26,
+          "pillar_score_100": 68.4,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 62,
+        "A02": 58,
+        "A03": 56,
+        "A04": 64,
+        "A05": 62,
+        "A06": 62,
+        "A07": 56,
+        "A08": 68,
+        "A09": 50,
+        "A10": 52,
+        "A11": 74,
+        "A12": 74,
+        "A13": 70,
+        "A14": 68,
+        "A15": 62,
+        "A16": 74,
+        "A17": 68,
+        "A18": 62,
+        "A19": 72,
+        "A20": 74,
+        "A21": 68,
+        "A22": 80,
+        "A23": 70,
+        "A24": 84,
+        "A25": 80,
+        "A26": 68,
+        "A27": 80,
+        "A28": 60,
+        "A29": 68,
+        "A30": 64
+      },
+      "balance": {
+        "min_axis": 50,
+        "min_axis_ids": [
+          "A09"
+        ],
+        "max_axis": 84,
+        "mean_axis": 67.0,
+        "std_dev_axes": 8.31,
+        "min_pillar": 58.4,
+        "max_pillar": 76.0,
+        "pillar_spread": 17.6
+      },
+      "top3_strengths": [
+        "Spec-Driven Development generating mandatory requirements.md (EARS notation), design.md, and tasks.md before edits",
+        "Shared .kiro/steering/ Markdown rules consistent across both IDE and kiro-cli",
+        "Event-driven hooks triggering tests, security linters, or agent prompts upon task completion"
+      ],
+      "addon_ideas": [
+        "Spec-gate command (/spec new|verify) validating EARS acceptance criteria + design + tasks before switching to act mode",
+        "Pure-Alien EARS-notation requirement linter checking 'WHEN ... THE SYSTEM SHALL ...' clauses",
+        "Shared steering directory auto-discovered by both interactive TUI and headless JSONL RPC modes"
+      ]
+    },
+    {
+      "rank": 10,
+      "id": "amp_sourcegraph",
+      "name": "Amp (Sourcegraph)",
+      "cohort": "Cohort B",
+      "vendor": "Sourcegraph",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 66.07,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.59,
+          "pillar_score_100": 47.44,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 12.04,
+          "pillar_score_100": 60.2,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.88,
+          "pillar_score_100": 77.11,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.97,
+          "pillar_score_100": 74.81,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.55,
+          "pillar_score_100": 77.0,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 9.04,
+          "pillar_score_100": 60.27,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 48,
+        "A02": 50,
+        "A03": 42,
+        "A04": 48,
+        "A05": 50,
+        "A06": 62,
+        "A07": 56,
+        "A08": 74,
+        "A09": 58,
+        "A10": 48,
+        "A11": 80,
+        "A12": 82,
+        "A13": 78,
+        "A14": 74,
+        "A15": 68,
+        "A16": 76,
+        "A17": 68,
+        "A18": 78,
+        "A19": 72,
+        "A20": 78,
+        "A21": 82,
+        "A22": 80,
+        "A23": 74,
+        "A24": 72,
+        "A25": 76,
+        "A26": 58,
+        "A27": 62,
+        "A28": 60,
+        "A29": 62,
+        "A30": 60
+      },
+      "balance": {
+        "min_axis": 42,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 82,
+        "mean_axis": 65.87,
+        "std_dev_axes": 11.85,
+        "min_pillar": 47.44,
+        "max_pillar": 77.11,
+        "pillar_spread": 29.67
+      },
+      "top3_strengths": [
+        "Persistent cloud-synced Threads with workspace sharing preserving full tool-call histories as team knowledge",
+        "Remote Orbs execution decoupling long-running agent tasks from the user's laptop across CLI/IDE/web",
+        "Opinionated capability presets (Rush/Deep/Smart) plus specialized Librarian subagent leveraging massive code-search MCP"
+      ],
+      "addon_ideas": [
+        "Exportable/shareable Thread snapshot format (JSONL + FNV-64 manifest) for durable team handoff",
+        "Dynamic taredacted-key preset router (rush/balanced/deep) mapping presets onto failover-ladder models",
+        "Read-only Librarian subagent persona strictly scoped to search/read/repo_map/fuzzy_find tools"
+      ]
+    },
+    {
+      "rank": 11,
+      "id": "devin_cognition",
+      "name": "Devin (Cognition)",
+      "cohort": "Cohort B",
+      "vendor": "Cognition",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 66.0,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.75,
+          "pillar_score_100": 54.69,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 9.36,
+          "pillar_score_100": 46.8,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.37,
+          "pillar_score_100": 74.28,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.03,
+          "pillar_score_100": 75.19,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.01,
+          "pillar_score_100": 73.4,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.48,
+          "pillar_score_100": 76.53,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 52,
+        "A02": 58,
+        "A03": 50,
+        "A04": 60,
+        "A05": 54,
+        "A06": 44,
+        "A07": 34,
+        "A08": 66,
+        "A09": 62,
+        "A10": 32,
+        "A11": 74,
+        "A12": 76,
+        "A13": 66,
+        "A14": 74,
+        "A15": 82,
+        "A16": 76,
+        "A17": 68,
+        "A18": 78,
+        "A19": 74,
+        "A20": 78,
+        "A21": 76,
+        "A22": 74,
+        "A23": 74,
+        "A24": 72,
+        "A25": 70,
+        "A26": 86,
+        "A27": 78,
+        "A28": 68,
+        "A29": 70,
+        "A30": 76
+      },
+      "balance": {
+        "min_axis": 32,
+        "min_axis_ids": [
+          "A10"
+        ],
+        "max_axis": 86,
+        "mean_axis": 66.73,
+        "std_dev_axes": 13.22,
+        "min_pillar": 46.8,
+        "max_pillar": 76.53,
+        "pillar_spread": 29.73
+      },
+      "top3_strengths": [
+        "Single-writer + read-only subagent production topology preventing conflicting multi-agent edits and context drift",
+        "DeepWiki automated codebase documentation generator (wiki.json) producing architecture maps and source links",
+        "ACU (Agent Compute Unit) programmatic budget metering with API caps and human-in-the-loop checkpoints"
+      ],
+      "addon_ideas": [
+        "Static DeepWiki generator command (/wiki) producing linked architecture summaries from repo_map + codegraph",
+        "Single-writer lock invariant documented and enforced across parallel spawned subagents (read-only scouts default)",
+        "Composite ACU-style compute budget accounting (tokens + wall ms + tool exec count) in llm_cost.aln"
+      ]
+    },
+    {
+      "rank": 12,
+      "id": "plandex_v2",
+      "name": "Plandex v2",
+      "cohort": "Cohort B",
+      "vendor": "Plandex (OSS)",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 65.4,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.05,
+          "pillar_score_100": 44.06,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 13.74,
+          "pillar_score_100": 68.7,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.03,
+          "pillar_score_100": 72.39,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.52,
+          "pillar_score_100": 78.25,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 9.87,
+          "pillar_score_100": 65.8,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 9.19,
+          "pillar_score_100": 61.27,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 44,
+        "A02": 46,
+        "A03": 42,
+        "A04": 46,
+        "A05": 42,
+        "A06": 76,
+        "A07": 68,
+        "A08": 66,
+        "A09": 58,
+        "A10": 72,
+        "A11": 80,
+        "A12": 72,
+        "A13": 70,
+        "A14": 74,
+        "A15": 64,
+        "A16": 84,
+        "A17": 72,
+        "A18": 84,
+        "A19": 70,
+        "A20": 76,
+        "A21": 58,
+        "A22": 52,
+        "A23": 86,
+        "A24": 60,
+        "A25": 76,
+        "A26": 64,
+        "A27": 64,
+        "A28": 60,
+        "A29": 62,
+        "A30": 54
+      },
+      "balance": {
+        "min_axis": 42,
+        "min_axis_ids": [
+          "A03",
+          "A05"
+        ],
+        "max_axis": 86,
+        "mean_axis": 64.73,
+        "std_dev_axes": 12.53,
+        "min_pillar": 44.06,
+        "max_pillar": 78.25,
+        "pillar_spread": 34.19
+      },
+      "top3_strengths": [
+        "Cumulative diff-review sandbox keeping all multi-file edits isolated from disk until explicit human apply/upsert",
+        "Tree-sitter project maps scaling to 20M+ token repos paired with selective snippet loading",
+        "Git-like plan branching, rewind, and versioned task state with multi-model planner/applier packs"
+      ],
+      "addon_ideas": [
+        "Persistent staging-overlay sandbox mode (/stage diff|apply|discard) buffering multi-turn apply_patch edits before disk commit",
+        "Two-stage edit/fast-applier model pack option routing plan/diff generation and apply validation separately",
+        "Cumulative multi-turn diff preview with per-hunk accept/reject before writing working tree"
+      ]
+    },
+    {
+      "rank": 13,
+      "id": "goose",
+      "name": "Goose",
+      "cohort": "Cohort A",
+      "vendor": "Block / AAIF",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 64.76,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.58,
+          "pillar_score_100": 47.38,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 13.6,
+          "pillar_score_100": 68.0,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.44,
+          "pillar_score_100": 69.11,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 9.81,
+          "pillar_score_100": 61.31,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.17,
+          "pillar_score_100": 74.47,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 10.16,
+          "pillar_score_100": 67.73,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 44,
+        "A02": 46,
+        "A03": 44,
+        "A04": 58,
+        "A05": 46,
+        "A06": 78,
+        "A07": 72,
+        "A08": 70,
+        "A09": 42,
+        "A10": 68,
+        "A11": 78,
+        "A12": 72,
+        "A13": 64,
+        "A14": 66,
+        "A15": 62,
+        "A16": 66,
+        "A17": 58,
+        "A18": 54,
+        "A19": 62,
+        "A20": 68,
+        "A21": 70,
+        "A22": 86,
+        "A23": 58,
+        "A24": 90,
+        "A25": 68,
+        "A26": 68,
+        "A27": 82,
+        "A28": 58,
+        "A29": 66,
+        "A30": 62
+      },
+      "balance": {
+        "min_axis": 42,
+        "min_axis_ids": [
+          "A09"
+        ],
+        "max_axis": 90,
+        "mean_axis": 64.2,
+        "std_dev_axes": 12.03,
+        "min_pillar": 47.38,
+        "max_pillar": 74.47,
+        "pillar_spread": 27.09
+      },
+      "top3_strengths": [
+        "Declarative YAML/S-exp Reusable Recipes",
+        "4-Tier Permission Modes (auto/smart/manual/chat-only)",
+        "MCP Extension Safety Gate / Allowlist Check"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 14,
+      "id": "deepseek-harness",
+      "name": "DeepSeek Harness (dsh)",
+      "cohort": "Cohort A",
+      "vendor": "DeepSeek AI",
+      "evidence_kind": "measured_local",
+      "grand_total_100": 62.26,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 6.92,
+          "pillar_score_100": 43.25,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 10.64,
+          "pillar_score_100": 53.2,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.83,
+          "pillar_score_100": 76.83,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 10.81,
+          "pillar_score_100": 67.56,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 10.32,
+          "pillar_score_100": 68.8,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 9.74,
+          "pillar_score_100": 64.93,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 42,
+        "A02": 48,
+        "A03": 38,
+        "A04": 48,
+        "A05": 40,
+        "A06": 66,
+        "A07": 42,
+        "A08": 68,
+        "A09": 52,
+        "A10": 32,
+        "A11": 88,
+        "A12": 94,
+        "A13": 52,
+        "A14": 68,
+        "A15": 74,
+        "A16": 72,
+        "A17": 68,
+        "A18": 60,
+        "A19": 66,
+        "A20": 74,
+        "A21": 72,
+        "A22": 74,
+        "A23": 62,
+        "A24": 74,
+        "A25": 60,
+        "A26": 62,
+        "A27": 64,
+        "A28": 56,
+        "A29": 78,
+        "A30": 64
+      },
+      "balance": {
+        "min_axis": 32,
+        "min_axis_ids": [
+          "A10"
+        ],
+        "max_axis": 94,
+        "mean_axis": 61.93,
+        "std_dev_axes": 14.46,
+        "min_pillar": 43.25,
+        "max_pillar": 76.83,
+        "pillar_spread": 33.58
+      },
+      "top3_strengths": [
+        "Strict Prefix-Stable Tool & System Serialization",
+        "Thinking & Signature Exact Multi-Turn Replay",
+        "Compact Tool-Schema Subset Filter per Mode"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 15,
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "cohort": "Cohort A",
+      "vendor": "Google",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 62.0,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 8.13,
+          "pillar_score_100": 50.81,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 9.54,
+          "pillar_score_100": 47.7,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.89,
+          "pillar_score_100": 71.61,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 10.2,
+          "pillar_score_100": 63.75,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 10.65,
+          "pillar_score_100": 71.0,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 10.59,
+          "pillar_score_100": 70.6,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 52,
+        "A02": 50,
+        "A03": 48,
+        "A04": 56,
+        "A05": 48,
+        "A06": 46,
+        "A07": 44,
+        "A08": 66,
+        "A09": 38,
+        "A10": 42,
+        "A11": 76,
+        "A12": 78,
+        "A13": 68,
+        "A14": 70,
+        "A15": 62,
+        "A16": 68,
+        "A17": 64,
+        "A18": 54,
+        "A19": 64,
+        "A20": 72,
+        "A21": 64,
+        "A22": 76,
+        "A23": 78,
+        "A24": 78,
+        "A25": 58,
+        "A26": 78,
+        "A27": 74,
+        "A28": 58,
+        "A29": 70,
+        "A30": 68
+      },
+      "balance": {
+        "min_axis": 38,
+        "min_axis_ids": [
+          "A09"
+        ],
+        "max_axis": 78,
+        "mean_axis": 62.27,
+        "std_dev_axes": 11.9,
+        "min_pillar": 47.7,
+        "max_pillar": 71.61,
+        "pillar_spread": 23.91
+      },
+      "top3_strengths": [
+        "Shadow Checkpoint Snapshot & /restore Rollback",
+        "Extension Bundle Packaging (context+commands+MCP)",
+        "Read-Only Project Context Rules (GEMINI.md pattern)"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 16,
+      "id": "windsurf_cascade",
+      "name": "Windsurf Cascade",
+      "cohort": "Cohort B",
+      "vendor": "Codeium / Cognition",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 61.98,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.75,
+          "pillar_score_100": 48.44,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 10.24,
+          "pillar_score_100": 51.2,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.66,
+          "pillar_score_100": 70.33,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 12.04,
+          "pillar_score_100": 75.25,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 10.34,
+          "pillar_score_100": 68.93,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 8.95,
+          "pillar_score_100": 59.67,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 46,
+        "A02": 48,
+        "A03": 44,
+        "A04": 54,
+        "A05": 52,
+        "A06": 46,
+        "A07": 40,
+        "A08": 78,
+        "A09": 56,
+        "A10": 38,
+        "A11": 74,
+        "A12": 76,
+        "A13": 68,
+        "A14": 70,
+        "A15": 60,
+        "A16": 74,
+        "A17": 72,
+        "A18": 74,
+        "A19": 74,
+        "A20": 84,
+        "A21": 60,
+        "A22": 72,
+        "A23": 70,
+        "A24": 76,
+        "A25": 68,
+        "A26": 58,
+        "A27": 66,
+        "A28": 58,
+        "A29": 60,
+        "A30": 56
+      },
+      "balance": {
+        "min_axis": 38,
+        "min_axis_ids": [
+          "A10"
+        ],
+        "max_axis": 84,
+        "mean_axis": 62.4,
+        "std_dev_axes": 12.24,
+        "min_pillar": 48.44,
+        "max_pillar": 75.25,
+        "pillar_spread": 26.81
+      },
+      "top3_strengths": [
+        "Fast Context (SWE-grep) parallel retrieval engine scanning large codebases with minimal turn latency",
+        "Cascade Memories persisting key discoveries, architectural decisions, and fixes across sessions",
+        "Three-tier rules hierarchy (local workspace, global user, enterprise system compliance) with explicit do_not constraints"
+      ],
+      "addon_ideas": [
+        "Parallel sub-agent grep-scout returning ranked file+line spans in a single batched turn (fast_context tool)",
+        "Auto-promoted session Memory notes stored in AlienDB with BM25 recall and expiry/provenance tags",
+        "Explicit system/enterprise immutable do_not rule tier checked alongside principles.aln"
+      ]
+    },
+    {
+      "rank": 17,
+      "id": "swe-agent-openhands",
+      "name": "SWE-agent / OpenHands",
+      "cohort": "Cohort A",
+      "vendor": "Princeton / All Hands AI",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 61.24,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.27,
+          "pillar_score_100": 45.44,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 7.04,
+          "pillar_score_100": 35.2,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.63,
+          "pillar_score_100": 70.17,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.66,
+          "pillar_score_100": 72.88,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.18,
+          "pillar_score_100": 74.53,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 11.46,
+          "pillar_score_100": 76.4,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 42,
+        "A02": 52,
+        "A03": 38,
+        "A04": 50,
+        "A05": 46,
+        "A06": 26,
+        "A07": 22,
+        "A08": 56,
+        "A09": 54,
+        "A10": 26,
+        "A11": 74,
+        "A12": 72,
+        "A13": 62,
+        "A14": 74,
+        "A15": 68,
+        "A16": 78,
+        "A17": 68,
+        "A18": 62,
+        "A19": 72,
+        "A20": 88,
+        "A21": 78,
+        "A22": 68,
+        "A23": 68,
+        "A24": 84,
+        "A25": 74,
+        "A26": 84,
+        "A27": 64,
+        "A28": 66,
+        "A29": 76,
+        "A30": 90
+      },
+      "balance": {
+        "min_axis": 22,
+        "min_axis_ids": [
+          "A07"
+        ],
+        "max_axis": 90,
+        "mean_axis": 62.73,
+        "std_dev_axes": 17.97,
+        "min_pillar": 35.2,
+        "max_pillar": 76.4,
+        "pillar_spread": 41.2
+      },
+      "top3_strengths": [
+        "Path-Scoped Microagents & @file Context Expander",
+        "ACI Smart Truncation + Artifact Spill Pointer",
+        "Trajectory Evaluator & JSON Event Replay Scoring"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 18,
+      "id": "cline-roo-code",
+      "name": "Cline / Roo Code",
+      "cohort": "Cohort A",
+      "vendor": "Cline Bot / Roo Code",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 61.08,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.28,
+          "pillar_score_100": 45.5,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 7.66,
+          "pillar_score_100": 38.3,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 13.22,
+          "pillar_score_100": 73.44,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 11.32,
+          "pillar_score_100": 70.75,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 12.08,
+          "pillar_score_100": 80.53,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 9.52,
+          "pillar_score_100": 63.47,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 44,
+        "A02": 44,
+        "A03": 44,
+        "A04": 52,
+        "A05": 44,
+        "A06": 34,
+        "A07": 28,
+        "A08": 60,
+        "A09": 40,
+        "A10": 32,
+        "A11": 84,
+        "A12": 78,
+        "A13": 58,
+        "A14": 70,
+        "A15": 74,
+        "A16": 74,
+        "A17": 78,
+        "A18": 56,
+        "A19": 74,
+        "A20": 78,
+        "A21": 80,
+        "A22": 74,
+        "A23": 84,
+        "A24": 78,
+        "A25": 88,
+        "A26": 54,
+        "A27": 78,
+        "A28": 62,
+        "A29": 64,
+        "A30": 62
+      },
+      "balance": {
+        "min_axis": 28,
+        "min_axis_ids": [
+          "A07"
+        ],
+        "max_axis": 88,
+        "mean_axis": 62.33,
+        "std_dev_axes": 17.06,
+        "min_pillar": 38.3,
+        "max_pillar": 80.53,
+        "pillar_spread": 42.23
+      },
+      "top3_strengths": [
+        "Role-Based Modes (plan/act/architect/review/debug)",
+        "Structured Task Checklist & Boomerang Summary",
+        "File-Read Freshness & Conflict Detection (FNV-64)"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 19,
+      "id": "pi-coding-agent",
+      "name": "Pi Coding Agent",
+      "cohort": "Cohort A",
+      "vendor": "Mario Zechner (@badlogic)",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 60.39,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 6.37,
+          "pillar_score_100": 39.81,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 12.26,
+          "pillar_score_100": 61.3,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 14.72,
+          "pillar_score_100": 81.78,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 8.54,
+          "pillar_score_100": 53.37,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 11.33,
+          "pillar_score_100": 75.53,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 7.17,
+          "pillar_score_100": 47.8,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 38,
+        "A02": 44,
+        "A03": 34,
+        "A04": 42,
+        "A05": 42,
+        "A06": 64,
+        "A07": 62,
+        "A08": 74,
+        "A09": 38,
+        "A10": 62,
+        "A11": 84,
+        "A12": 86,
+        "A13": 94,
+        "A14": 72,
+        "A15": 68,
+        "A16": 60,
+        "A17": 58,
+        "A18": 35,
+        "A19": 48,
+        "A20": 74,
+        "A21": 66,
+        "A22": 86,
+        "A23": 92,
+        "A24": 76,
+        "A25": 56,
+        "A26": 38,
+        "A27": 48,
+        "A28": 46,
+        "A29": 62,
+        "A30": 48
+      },
+      "balance": {
+        "min_axis": 34,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 94,
+        "mean_axis": 59.9,
+        "std_dev_axes": 17.64,
+        "min_pillar": 39.81,
+        "max_pillar": 81.78,
+        "pillar_spread": 41.97
+      },
+      "top3_strengths": [
+        "Tree Session DAG Branching & /tree Navigator",
+        "Minimal Core Toolset Philosophy (no schema bloat)",
+        "Embeddable JSONL RPC Headless Mode & SDK Contract"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 20,
+      "id": "aider",
+      "name": "Aider",
+      "cohort": "Cohort A",
+      "vendor": "Paul Gauthier",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 59.95,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 5.39,
+          "pillar_score_100": 33.69,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 11.07,
+          "pillar_score_100": 55.35,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 14.0,
+          "pillar_score_100": 77.78,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 13.55,
+          "pillar_score_100": 84.69,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 8.84,
+          "pillar_score_100": 58.93,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 7.1,
+          "pillar_score_100": 47.33,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 32,
+        "A02": 42,
+        "A03": 28,
+        "A04": 34,
+        "A05": 32,
+        "A06": 54,
+        "A07": 62,
+        "A08": 62,
+        "A09": 35,
+        "A10": 58,
+        "A11": 86,
+        "A12": 82,
+        "A13": 78,
+        "A14": 72,
+        "A15": 66,
+        "A16": 84,
+        "A17": 74,
+        "A18": 94,
+        "A19": 86,
+        "A20": 80,
+        "A21": 42,
+        "A22": 40,
+        "A23": 72,
+        "A24": 62,
+        "A25": 86,
+        "A26": 32,
+        "A27": 46,
+        "A28": 44,
+        "A29": 68,
+        "A30": 52
+      },
+      "balance": {
+        "min_axis": 28,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 94,
+        "mean_axis": 59.5,
+        "std_dev_axes": 19.86,
+        "min_pillar": 33.69,
+        "max_pillar": 84.69,
+        "pillar_spread": 51.0
+      },
+      "top3_strengths": [
+        "Multi-Language Symbol Repo Map + Ref Ranker",
+        "Architect/Editor Dual-Model Handoff Mode",
+        "Auto-Lint / Test Verify Loop with Patch Rollback"
+      ],
+      "addon_ideas": []
+    },
+    {
+      "rank": 21,
+      "id": "continue_dev",
+      "name": "Continue.dev (CLI cn + IDE)",
+      "cohort": "Cohort B",
+      "vendor": "Continue",
+      "evidence_kind": "public_docs_inferred",
+      "grand_total_100": 58.83,
+      "pillar_totals": {
+        "P1": {
+          "weighted_points": 7.33,
+          "pillar_score_100": 45.81,
+          "max_points": 16.0
+        },
+        "P2": {
+          "weighted_points": 10.36,
+          "pillar_score_100": 51.8,
+          "max_points": 20.0
+        },
+        "P3": {
+          "weighted_points": 12.63,
+          "pillar_score_100": 70.17,
+          "max_points": 18.0
+        },
+        "P4": {
+          "weighted_points": 10.2,
+          "pillar_score_100": 63.75,
+          "max_points": 16.0
+        },
+        "P5": {
+          "weighted_points": 9.86,
+          "pillar_score_100": 65.73,
+          "max_points": 15.0
+        },
+        "P6": {
+          "weighted_points": 8.45,
+          "pillar_score_100": 56.33,
+          "max_points": 15.0
+        }
+      },
+      "axis_scores": {
+        "A01": 44,
+        "A02": 44,
+        "A03": 38,
+        "A04": 54,
+        "A05": 52,
+        "A06": 54,
+        "A07": 48,
+        "A08": 64,
+        "A09": 44,
+        "A10": 46,
+        "A11": 80,
+        "A12": 72,
+        "A13": 74,
+        "A14": 64,
+        "A15": 56,
+        "A16": 68,
+        "A17": 62,
+        "A18": 58,
+        "A19": 62,
+        "A20": 70,
+        "A21": 52,
+        "A22": 78,
+        "A23": 58,
+        "A24": 82,
+        "A25": 60,
+        "A26": 50,
+        "A27": 72,
+        "A28": 52,
+        "A29": 58,
+        "A30": 50
+      },
+      "balance": {
+        "min_axis": 38,
+        "min_axis_ids": [
+          "A03"
+        ],
+        "max_axis": 82,
+        "mean_axis": 58.87,
+        "std_dev_axes": 11.46,
+        "min_pillar": 45.81,
+        "max_pillar": 70.17,
+        "pillar_spread": 24.36
+      },
+      "top3_strengths": [
+        "Composable YAML config.yaml Hub blocks (uses: owner/item-name) sharing models, rules, and MCP servers cleanly",
+        "Scriptable headless cn -p mode with --silent, --format json, stdin piping, and explicit --allow flags",
+        "Ad-hoc CLI rule injection (--rule) overriding or augmenting rules without mutating repository config files"
+      ],
+      "addon_ideas": [
+        "One-shot --prompt/--silent/--json headless piping mode accepting stdin diffs for CI automation",
+        "Repeatable --rule <file|text> flag appending scoped rules to dynamic turn context without busting prefix cache",
+        "Composable locked recipe/config block manifest format pinned by FNV-64 content hash"
+      ]
+    }
+  ],
+  "embabel": {
+    "w1": [
+      {
+        "workload": "W1_multitool_edit",
+        "kind": "alien-openai",
+        "exit_code": 0,
+        "wall_ms": 220.2,
+        "loop_span_ms": 203.8,
+        "parallel_3read_ms": 1.8,
+        "peak_rss_mib": 13.81,
+        "api_turns": 13,
+        "expected_turns": 13,
+        "exact_turns": true,
+        "aux_requests": 0,
+        "tool_count": 17,
+        "t1_prompt_tokens": 2240,
+        "t1_sys_bytes": 2,
+        "t1_tools_bytes": 6356,
+        "final_prompt_tokens": 42661,
+        "total_miss_tokens": 42898,
+        "total_hit_tokens": 268864,
+        "total_out_tokens": 704,
+        "overall_hit_rate_pct": 86.24,
+        "warm_hit_rate_pct": 86.86,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "12/12",
+        "sig_replay": "12/12",
+        "tool_results_seen": 14,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 153312,
+        "completed_marker": true,
+        "edit_verified": true,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.019835,
+            "baseline": 0.087589,
+            "saved_usd": 0.067754,
+            "saved_pct": 77.35
+          },
+          "deepseek-flash": {
+            "actual": 0.015327,
+            "baseline": 0.094373,
+            "saved_usd": 0.079046,
+            "saved_pct": 83.76
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.071243,
+            "baseline": 0.414314,
+            "saved_usd": 0.34307,
+            "saved_pct": 82.8
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "find"
+            ],
+            "lens": [
+              262
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt\\nembabel-agent-api/src/main/kotlin/com/em"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              702
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/plan/goap/OptimizingGoapPlanner.kt:26: abstract class OptimizingGoapPlanner(\\nembabel-agent-api"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              7015
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/PromptRunner.kt:32: import com.embabel.agent.spi.loop.ToolNotFoundPolicy\\nemba"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read",
+              "read",
+              "read"
+            ],
+            "lens": [
+              21497,
+              18420,
+              16202
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n",
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n",
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 11,
+            "tools": [
+              "edit"
+            ],
+            "lens": [
+              102
+            ],
+            "heads": [
+              "edited embabel-agent-api/src/main/kotlin/com/embabel/plan/goap/astar/AStarGoapPlanner.kt (14502 bytes)"
+            ]
+          },
+          {
+            "step": 12,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              1036
+            ],
+            "heads": [
+              "35:  * 4. Always expand the state with the lowest f-score first\\n36:  * 5. Track visited states and their best known costs to avoid cycles an"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      },
+      {
+        "workload": "W1_multitool_edit",
+        "kind": "alien-anthropic",
+        "exit_code": 0,
+        "wall_ms": 184.5,
+        "loop_span_ms": 163.5,
+        "parallel_3read_ms": 1.8,
+        "peak_rss_mib": 13.59,
+        "api_turns": 13,
+        "expected_turns": 13,
+        "exact_turns": true,
+        "aux_requests": 0,
+        "tool_count": 17,
+        "t1_prompt_tokens": 2125,
+        "t1_sys_bytes": 2959,
+        "t1_tools_bytes": 5852,
+        "final_prompt_tokens": 42629,
+        "total_miss_tokens": 43005,
+        "total_hit_tokens": 267776,
+        "total_out_tokens": 704,
+        "overall_hit_rate_pct": 86.16,
+        "warm_hit_rate_pct": 86.76,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "12/12",
+        "sig_replay": "12/12",
+        "tool_results_seen": 14,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 153312,
+        "completed_marker": true,
+        "edit_verified": true,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.019835,
+            "baseline": 0.087314,
+            "saved_usd": 0.06748,
+            "saved_pct": 77.28
+          },
+          "deepseek-flash": {
+            "actual": 0.015353,
+            "baseline": 0.094079,
+            "saved_usd": 0.078726,
+            "saved_pct": 83.68
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.071337,
+            "baseline": 0.413019,
+            "saved_usd": 0.341682,
+            "saved_pct": 82.73
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "find"
+            ],
+            "lens": [
+              262
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt\\nembabel-agent-api/src/main/kotlin/com/em"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              702
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/plan/goap/OptimizingGoapPlanner.kt:26: abstract class OptimizingGoapPlanner(\\nembabel-agent-api"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              7015
+            ],
+            "heads": [
+              "embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/PromptRunner.kt:32: import com.embabel.agent.spi.loop.ToolNotFoundPolicy\\nemba"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read",
+              "read",
+              "read"
+            ],
+            "lens": [
+              21497,
+              18420,
+              16202
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n",
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n",
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 11,
+            "tools": [
+              "edit"
+            ],
+            "lens": [
+              102
+            ],
+            "heads": [
+              "edited embabel-agent-api/src/main/kotlin/com/embabel/plan/goap/astar/AStarGoapPlanner.kt (14502 bytes)"
+            ]
+          },
+          {
+            "step": 12,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              1036
+            ],
+            "heads": [
+              "35:  * 4. Always expand the state with the lowest f-score first\\n36:  * 5. Track visited states and their best known costs to avoid cycles an"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      },
+      {
+        "workload": "W1_multitool_edit",
+        "kind": "dsh",
+        "exit_code": 0,
+        "wall_ms": 1164.9,
+        "loop_span_ms": 305.2,
+        "parallel_3read_ms": 40.5,
+        "peak_rss_mib": 241.2,
+        "api_turns": 13,
+        "expected_turns": 13,
+        "exact_turns": true,
+        "aux_requests": 1,
+        "tool_count": 23,
+        "t1_prompt_tokens": 5998,
+        "t1_sys_bytes": 3181,
+        "t1_tools_bytes": 17608,
+        "final_prompt_tokens": 48527,
+        "total_miss_tokens": 48910,
+        "total_hit_tokens": 325312,
+        "total_out_tokens": 704,
+        "overall_hit_rate_pct": 86.93,
+        "warm_hit_rate_pct": 88.35,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "12/12",
+        "sig_replay": "12/12",
+        "tool_results_seen": 14,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 164989,
+        "completed_marker": true,
+        "edit_verified": true,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.023099,
+            "baseline": 0.105078,
+            "saved_usd": 0.081979,
+            "saved_pct": 78.02
+          },
+          "deepseek-flash": {
+            "actual": 0.01747,
+            "baseline": 0.113111,
+            "saved_usd": 0.095642,
+            "saved_pct": 84.56
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.081663,
+            "baseline": 0.496761,
+            "saved_usd": 0.415098,
+            "saved_pct": 83.56
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "glob"
+            ],
+            "lens": [
+              294
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt\\nembabel-agen"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              624
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"Found 5 matches\\n\\nembabel-agent-api/src/main/kotlin/com/embabel/plan/goap/OptimizingGoapPlanner.kt\\nLine 26: abs"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "grep"
+            ],
+            "lens": [
+              4545
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"Found 44 matches\\n\\nembabel-agent-api/src/main/kotlin/com/embabel/agent/test/unit/FakePromptRunner.kt\\nLine 38: i"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read",
+              "read",
+              "read"
+            ],
+            "lens": [
+              26603,
+              19143,
+              16890
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba",
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba",
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 11,
+            "tools": [
+              "edit"
+            ],
+            "lens": [
+              254
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"The file /Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/e"
+            ]
+          },
+          {
+            "step": 12,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              1385
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      }
+    ],
+    "w2": [
+      {
+        "workload": "W2_20file_review",
+        "kind": "alien-openai",
+        "exit_code": 0,
+        "wall_ms": 76.6,
+        "loop_span_ms": 56.5,
+        "parallel_3read_ms": null,
+        "peak_rss_mib": 14.2,
+        "api_turns": 21,
+        "expected_turns": 21,
+        "exact_turns": true,
+        "aux_requests": 0,
+        "tool_count": 17,
+        "t1_prompt_tokens": 2240,
+        "t1_sys_bytes": 2,
+        "t1_tools_bytes": 6356,
+        "final_prompt_tokens": 80858,
+        "total_miss_tokens": 81307,
+        "total_hit_tokens": 822656,
+        "total_out_tokens": 992,
+        "overall_hit_rate_pct": 91.01,
+        "warm_hit_rate_pct": 91.23,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "20/20",
+        "sig_replay": "20/20",
+        "tool_results_seen": 20,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 299667,
+        "completed_marker": true,
+        "edit_verified": null,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.046217,
+            "baseline": 0.253526,
+            "saved_usd": 0.207309,
+            "saved_pct": 81.77
+          },
+          "deepseek-flash": {
+            "actual": 0.030518,
+            "baseline": 0.272379,
+            "saved_usd": 0.241861,
+            "saved_pct": 88.8
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.14745,
+            "baseline": 1.197159,
+            "saved_usd": 1.049709,
+            "saved_pct": 87.68
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              21497
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              18420
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              16202
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              14165
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 19,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              12805
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 20,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              17685
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      },
+      {
+        "workload": "W2_20file_review",
+        "kind": "alien-anthropic",
+        "exit_code": 0,
+        "wall_ms": 87.7,
+        "loop_span_ms": 61.9,
+        "parallel_3read_ms": null,
+        "peak_rss_mib": 14.27,
+        "api_turns": 21,
+        "expected_turns": 21,
+        "exact_turns": true,
+        "aux_requests": 0,
+        "tool_count": 17,
+        "t1_prompt_tokens": 2125,
+        "t1_sys_bytes": 2959,
+        "t1_tools_bytes": 5852,
+        "final_prompt_tokens": 80889,
+        "total_miss_tokens": 81567,
+        "total_hit_tokens": 821440,
+        "total_out_tokens": 992,
+        "overall_hit_rate_pct": 90.97,
+        "warm_hit_rate_pct": 91.18,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "20/20",
+        "sig_replay": "20/20",
+        "tool_results_seen": 20,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 299667,
+        "completed_marker": true,
+        "edit_verified": null,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.046256,
+            "baseline": 0.253259,
+            "saved_usd": 0.207003,
+            "saved_pct": 81.74
+          },
+          "deepseek-flash": {
+            "actual": 0.030589,
+            "baseline": 0.272093,
+            "saved_usd": 0.241503,
+            "saved_pct": 88.76
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.14774,
+            "baseline": 1.195898,
+            "saved_usd": 1.048157,
+            "saved_pct": 87.65
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              21497
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              18420
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              16202
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              14165
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 19,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              12805
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          },
+          {
+            "step": 20,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              17685
+            ],
+            "heads": [
+              "1: /*\\n2:  * Copyright 2024-2026 Embabel Pty Ltd.\\n3:  *\\n4:  * Licensed under the Apache License, Version 2.0 (the \"License\");\\n5:  * you may n"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      },
+      {
+        "workload": "W2_20file_review",
+        "kind": "dsh",
+        "exit_code": 0,
+        "wall_ms": 934.4,
+        "loop_span_ms": 429.4,
+        "parallel_3read_ms": null,
+        "peak_rss_mib": 244.23,
+        "api_turns": 21,
+        "expected_turns": 21,
+        "exact_turns": true,
+        "aux_requests": 1,
+        "tool_count": 23,
+        "t1_prompt_tokens": 5998,
+        "t1_sys_bytes": 3181,
+        "t1_tools_bytes": 17608,
+        "final_prompt_tokens": 89631,
+        "total_miss_tokens": 90259,
+        "total_hit_tokens": 950912,
+        "total_out_tokens": 992,
+        "overall_hit_rate_pct": 91.33,
+        "warm_hit_rate_pct": 91.86,
+        "cache_bust_count": 0,
+        "cache_busts": [],
+        "reasoning_replay": "20/20",
+        "sig_replay": "20/20",
+        "tool_results_seen": 20,
+        "tool_errors": 0,
+        "tool_empty": 0,
+        "tool_result_bytes_final": 326864,
+        "completed_marker": true,
+        "edit_verified": null,
+        "costs": {
+          "deepseek-chat": {
+            "actual": 0.052315,
+            "baseline": 0.291945,
+            "saved_usd": 0.23963,
+            "saved_pct": 82.08
+          },
+          "deepseek-flash": {
+            "actual": 0.033974,
+            "baseline": 0.313542,
+            "saved_usd": 0.279568,
+            "saved_pct": 89.16
+          },
+          "deepseek-v4-pro": {
+            "actual": 0.16491,
+            "baseline": 1.378274,
+            "saved_usd": 1.213364,
+            "saved_pct": 88.04
+          }
+        },
+        "step_samples": [
+          {
+            "step": 1,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              26603
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 2,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              19143
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 3,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              16890
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 4,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              16371
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 19,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              13499
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          },
+          {
+            "step": 20,
+            "tools": [
+              "read"
+            ],
+            "lens": [
+              22046
+            ],
+            "heads": [
+              "[{\"type\": \"text\", \"text\": \"<path>/Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/embabel-agent/emba"
+            ]
+          }
+        ],
+        "stderr_tail": []
+      }
+    ],
+    "w3": {
+      "pass1_rc": 0,
+      "pass1_wall_ms": 1159.0,
+      "pass1_peak_rss_mib": 106.67,
+      "index_cold": "AlienDB workspace code index complete: indexed 1024 file(s) (4758 chunk(s)), skipped 0 unchanged, pruned 0 deleted (scan incomplete; prune skipped).",
+      "pass2_rc": 0,
+      "pass2_wall_ms": 987.3,
+      "pass2_peak_rss_mib": 165.36,
+      "index_incremental": "AlienDB workspace code index complete: indexed 601 file(s) (2364 chunk(s)), skipped 423 unchanged, pruned 0 deleted (scan incomplete; prune skipped).",
+      "recall_bm25_q1": "AlienDB BM25 recall for \"planner action goal preconditions\":\n- [code_index/f:01eb7f8b5547f1c6:embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt#159-188] by=indexer score=21.387331005647418: File: embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt (lines 159-188)\n            initialWorldState.entries.joinToString { \"${it.key} -> ${it.value}\" })\n\n        // Create planner with the determined world state\n        val planner = AStarGoapPlanner(WorldStateDeterminer.fromMap(initialWorldState))\n\n        // Convert agent actions to GOAP actions, removing only self-rerun hasRun_ conditions\n        val g",
+      "recall_hybrid_q1": "AlienDB Hybrid BM25+Vector recall for \"planner action goal preconditions\":\n- [code_index/f:01eb7f8b5547f1c6:embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt#189-224] by=indexer score=0.035441061670569866: File: embabel-agent-api/src/main/kotlin/com/embabel/agent/spi/validation/GoapPathToCompletionValidator.kt (lines 189-224)\n                if (goalOutputEffects.isNotEmpty()) {\n                    goalOutputEffects\n                } else {\n                    goalAction.effects.filterValues { it == ConditionDetermination.TRUE }\n                }\n            } else {\n                // For condition/output-based goals or goal getters, the goa",
+      "recall_hybrid_q2": "AlienDB Hybrid BM25+Vector recall for \"tool loop retry policy\":\n- [code_index/f:01fe0584e1010c58:embabel-agent-api/src/main/kotlin/com/embabel/agent/core/ActionRetryPolicy.kt#40-46] by=indexer score=0.03505674653215637: File: embabel-agent-api/src/main/kotlin/com/embabel/agent/core/ActionRetryPolicy.kt (lines 40-46)\n     * Default retry policy: uses the default {@link ActionQos}. Note that using this retry policy explicitly will not\n     * override any custom retry policy provided at any level, even if that custom retry policy is at a lower\n     * precedence than the one annotated with this retry policy.\n     */\n    DEFAULT\n\n}\n- [code_index/f:04e7bc816b0d0e60:embabel-agent-api/src/main/kotli",
+      "fork": "Forked copy-on-write AlienDB branch embabel-trial from active branch (blackboard notes and code index branched; conversation preserved).",
+      "note": "Saved AlienDB blackboard note #8748 [arch/embabel-note]",
+      "diff": "Branch diff (main -> embabel-trial): inserted=0 updated=0 deleted=0",
+      "switch": "Switched active AlienDB session branch to main (blackboard notes and code index switched; conversation preserved).",
+      "fleet": "alien-harness Fleet (alien-harness-1daba81383797b80)\nAlienDB Tier-2 WAL: epoch=9 lsn=46896 wal_bytes=36\nCounters: workers=0 (running=0, escalated=0) tasks(q/r/d)=0/0/0 pending_mail=0 active_locks=0 blackboard_notes=3086\nLive Supervised Workers:\n(no live workers yet; run /spawn <name> one-for-one)\nRecent Events:\n- #1 [RECOVER] supervisor: workers=0 requeued_tasks=0\n- #2 [RECOVER] supervisor: workers=0 requeued_tasks=0"
+    }
+  },
+  "graph_rpc": [
+    {
+      "command": "/graph audit",
+      "exit_code": 0,
+      "wall_ms": 43.07,
+      "peak_rss_bytes": 15007744,
+      "peak_rss_mib": 14.31,
+      "reply_chars": 4096,
+      "reply_preview": "codegraph audit: files=256 edges=349 cycles=5 smells=24\n  hub: embabel-agent-api/src/main/kotlin/com/embabel/agent/api/annotation/annotations.kt in=30 out=1\n  hub: embabel-agent-api/src/main/kotlin/com/embabel/agent/api/tool/Tool.kt in=28 out=0\n  hub: embabel-agent-anthropic/src/main/kotlin/com/embabel/agent/anthropic/AnthropicCachingConfig.kt in=22 out=0\n  hub: embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/OperationContext.kt in=21 out=11\n  hub: embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/autonomy/Autonomy.kt in=19 out=3\n  hub: embabel-agent-api/src/main/ko",
+      "stderr_tail": []
+    },
+    {
+      "command": "/graph blast annotations.kt 2",
+      "exit_code": 0,
+      "wall_ms": 45.19,
+      "peak_rss_bytes": 15302656,
+      "peak_rss_mib": 14.59,
+      "reply_chars": 4087,
+      "reply_preview": "blast(annotations.kt): 68 impacted file(s)\n  hop=1 fan_in=21 embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/OperationContext.kt\n  hop=1 fan_in=8 embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/PromptRunner.kt\n  hop=1 fan_in=7 embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/ActionContext.kt\n  hop=1 fan_in=6 embabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/Transformation.kt\n  hop=1 fan_in=6 embabel-agent-api/src/main/kotlin/com/embabel/agent/api/event/AgentProcessEvent.kt\n  hop=1 fan_in=5 embabel-agent-api/src/main/kotlin/com/embabel/ag",
+      "stderr_tail": []
+    },
+    {
+      "command": "/graph context planner goal",
+      "exit_code": 0,
+      "wall_ms": 44.38,
+      "peak_rss_bytes": 15220736,
+      "peak_rss_mib": 14.52,
+      "reply_chars": 1094,
+      "reply_preview": "3360\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api/annotation/annotations.kt\n3070\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/OperationContext.kt\n2749\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api/tool/Tool.kt\n2139\tembabel-agent-anthropic/src/main/kotlin/com/embabel/agent/anthropic/AnthropicCachingConfig.kt\n1982\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api/common/autonomy/Autonomy.kt\n1589\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api/annotation/support/AgentMetadataReader.kt\n1526\tembabel-agent-api/src/main/kotlin/com/embabel/agent/api",
+      "stderr_tail": []
+    }
+  ],
+  "fleet": {
+    "host": {
+      "os": "macOS aarch64",
+      "cpu_cores": 18,
+      "ram_gib": 48.0,
+      "ulimit_n": 1048575
+    },
+    "workload": "4-turn read-only multi-tool loop (1 read + parallel 2-read + grep + final) on embabel-agent",
+    "alien_harness": [
+      {
+        "kind": "alien-openai",
+        "n_sessions": 1,
+        "evidence_kind": "measured_local",
+        "ok_count": 1,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 29.0,
+        "sessions_per_sec": 34.51,
+        "p50_ms": 28.9,
+        "p95_ms": 28.9,
+        "p99_ms": 28.9,
+        "max_ms": 28.9,
+        "agg_peak_rss_mib": 9.23,
+        "per_session_rss_mib": 9.23,
+        "max_live_procs": 1,
+        "sampler_samples": 1,
+        "total_turns": 4,
+        "expected_turns": 4,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.01,
+        "warm_hit_pct": 63.36,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "3/3",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "alien-openai",
+        "n_sessions": 10,
+        "evidence_kind": "measured_local",
+        "ok_count": 10,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 60.6,
+        "sessions_per_sec": 165.06,
+        "p50_ms": 53.8,
+        "p95_ms": 60.5,
+        "p99_ms": 60.5,
+        "max_ms": 60.5,
+        "agg_peak_rss_mib": 63.14,
+        "per_session_rss_mib": 6.31,
+        "max_live_procs": 13,
+        "sampler_samples": 1,
+        "total_turns": 40,
+        "expected_turns": 40,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.01,
+        "warm_hit_pct": 63.36,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "30/30",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "alien-openai",
+        "n_sessions": 25,
+        "evidence_kind": "measured_local",
+        "ok_count": 25,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 156.6,
+        "sessions_per_sec": 159.59,
+        "p50_ms": 134.0,
+        "p95_ms": 155.8,
+        "p99_ms": 156.2,
+        "max_ms": 156.2,
+        "agg_peak_rss_mib": 227.52,
+        "per_session_rss_mib": 9.1,
+        "max_live_procs": 25,
+        "sampler_samples": 3,
+        "total_turns": 100,
+        "expected_turns": 100,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.01,
+        "warm_hit_pct": 63.36,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "75/75",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "alien-openai",
+        "n_sessions": 50,
+        "evidence_kind": "measured_local",
+        "ok_count": 50,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 301.3,
+        "sessions_per_sec": 165.97,
+        "p50_ms": 263.4,
+        "p95_ms": 299.8,
+        "p99_ms": 300.3,
+        "max_ms": 300.5,
+        "agg_peak_rss_mib": 457.22,
+        "per_session_rss_mib": 9.14,
+        "max_live_procs": 50,
+        "sampler_samples": 5,
+        "total_turns": 200,
+        "expected_turns": 200,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.01,
+        "warm_hit_pct": 63.36,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "150/150",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "alien-openai",
+        "n_sessions": 100,
+        "evidence_kind": "measured_local",
+        "ok_count": 100,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 680.4,
+        "sessions_per_sec": 146.98,
+        "p50_ms": 578.4,
+        "p95_ms": 672.3,
+        "p99_ms": 679.2,
+        "max_ms": 679.9,
+        "agg_peak_rss_mib": 923.23,
+        "per_session_rss_mib": 9.23,
+        "max_live_procs": 103,
+        "sampler_samples": 10,
+        "total_turns": 400,
+        "expected_turns": 400,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.01,
+        "warm_hit_pct": 63.36,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "300/300",
+        "aux_requests": 0,
+        "err_samples": []
+      }
+    ],
+    "dsh": [
+      {
+        "kind": "dsh",
+        "n_sessions": 1,
+        "evidence_kind": "measured_local",
+        "ok_count": 1,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 675.7,
+        "sessions_per_sec": 1.48,
+        "p50_ms": 675.6,
+        "p95_ms": 675.6,
+        "p99_ms": 675.6,
+        "max_ms": 675.6,
+        "agg_peak_rss_mib": 231.17,
+        "per_session_rss_mib": 231.17,
+        "max_live_procs": 2,
+        "sampler_samples": 17,
+        "total_turns": 4,
+        "expected_turns": 4,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 60.32,
+        "warm_hit_pct": 77.59,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "2/2",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "dsh",
+        "n_sessions": 10,
+        "evidence_kind": "measured_local",
+        "ok_count": 10,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 1621.4,
+        "sessions_per_sec": 6.17,
+        "p50_ms": 1609.9,
+        "p95_ms": 1619.9,
+        "p99_ms": 1621.0,
+        "max_ms": 1621.3,
+        "agg_peak_rss_mib": 2307.5,
+        "per_session_rss_mib": 230.75,
+        "max_live_procs": 12,
+        "sampler_samples": 38,
+        "total_turns": 40,
+        "expected_turns": 40,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 58.45,
+        "warm_hit_pct": 65.82,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "20/20",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "dsh",
+        "n_sessions": 25,
+        "evidence_kind": "measured_local",
+        "ok_count": 25,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 3875.0,
+        "sessions_per_sec": 6.45,
+        "p50_ms": 3838.1,
+        "p95_ms": 3874.6,
+        "p99_ms": 3874.8,
+        "max_ms": 3874.8,
+        "agg_peak_rss_mib": 5670.53,
+        "per_session_rss_mib": 226.82,
+        "max_live_procs": 27,
+        "sampler_samples": 86,
+        "total_turns": 100,
+        "expected_turns": 100,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 59.29,
+        "warm_hit_pct": 70.75,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "50/50",
+        "aux_requests": 0,
+        "err_samples": []
+      },
+      {
+        "kind": "dsh",
+        "n_sessions": 50,
+        "evidence_kind": "measured_local",
+        "ok_count": 50,
+        "all_ok": true,
+        "aborted_rss_guard": false,
+        "fleet_wall_ms": 8053.5,
+        "sessions_per_sec": 6.21,
+        "p50_ms": 7823.6,
+        "p95_ms": 8047.8,
+        "p99_ms": 8052.8,
+        "max_ms": 8053.2,
+        "agg_peak_rss_mib": 11048.45,
+        "per_session_rss_mib": 220.97,
+        "max_live_procs": 53,
+        "sampler_samples": 156,
+        "total_turns": 200,
+        "expected_turns": 200,
+        "total_tool_errors": 0,
+        "cache_hit_pct": 59.2,
+        "warm_hit_pct": 70.18,
+        "cache_busts": 0,
+        "reasoning_replay_ok": true,
+        "reasoning_ratio": "100/100",
+        "aux_requests": 0,
+        "err_samples": []
+      }
+    ],
+    "dsh_projected_100": {
+      "evidence_kind": "extrapolated_from_measured",
+      "basis_n": 50,
+      "basis_per_session_rss_mib": 220.97,
+      "projected_agg_peak_rss_mib": 22097.0
+    },
+    "embabel_git_clean": true
+  },
+  "redteam": {
+    "live_passed": 12,
+    "live_total": 12,
+    "gc64k_offline_passed": 9,
+    "gc64k_offline_total": 9,
+    "self_test_passed": 30,
+    "self_test_total": 30
+  },
+  "disclosure": "Truthfulness disclosure: Only alien-harness (measured on local macOS aarch64) and deepseek-harness (dsh) carry measured_local evidence. All other 19 coding-agent competitors carry public_docs_inferred scores derived from published documentation. All benchmark runs use deterministic local mock SSE proxies with real filesystem tool execution against embabel/embabel-agent (read-only for the 100-session sweep)."
+}
