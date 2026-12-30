@@ -1,0 +1,385 @@
+;;; src/alien_harness/policy_engine.aln -- Pure Glob Rule Matcher, Modes, Presets & Budget Gate
+;;; Verifies cleanly with --strict-types --caps none. Implements non-backtracking O(P*S) glob
+;;; matching, deny>ask>allow permission evaluation, strict read-only operational modes, granular
+;;; approval presets (never auto-approving deny), and overflow-safe budget ceiling checks.
+
+(module alien_harness.policy_engine
+  (export
+    glob-match-p
+    cmd-glob-match-p
+    PermRule make-permrule permrule-effect permrule-tool permrule-pattern
+    parse-perm-rule
+    read-only-tool-p
+    eval-tool-permission
+    normalize-op-mode
+    mode-allows-tool-p
+    normalize-approval-preset
+    approval-decision
+    BudgetLimits make-budgetlimits budgetlimits-max-turns budgetlimits-max-tokens budgetlimits-max-micro-usd
+    BudgetUsage make-budgetusage budgetusage-turns budgetusage-tokens budgetusage-micro-usd
+    check-budget-ceiling
+    budget-ceiling-detail)
+
+  (import result :as res)
+
+  ;; One permission rule: effect ('allow | 'ask | 'deny), lowercase tool name, and arg pattern.
+  (struct PermRule
+    (effect sym)
+    (tool str)
+    (pattern str))
+
+  ;; Hard execution budget ceilings (<= 0 disables a dimension).
+  (struct BudgetLimits
+    (max-turns i64)
+    (max-tokens i64)
+    (max-micro-usd i64))
+
+  ;; Observed execution usage counters for budget enforcement (negative values clamped to 0).
+  (struct BudgetUsage
+    (turns i64)
+    (tokens i64)
+    (micro-usd i64))
+
+  ;; True when byte b is ASCII whitespace (space, tab, LF, CR).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Scan forward past leading ASCII whitespace bytes.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  ;; Scan backward past trailing ASCII whitespace bytes.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Lowercase ASCII bytes and trim surrounding whitespace.
+  (def- norm-key ((s str)) -> str
+    (string-downcase (trim-ws s)))
+
+  ;; Glob token kinds: 0=literal, 1=any-char(?), 2=star(*), 3=globstar(**), 4=globstar-dir(**/).
+  ;; Compile pattern bytes into parallel reverse token list of (kind . byte).
+  (def- tokenize-glob-loop ((p str) (i i64) (n i64) (cross bool) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((b (byte p i)))
+        (cond
+          ((fx= b 63)
+           (tokenize-glob-loop p (fx+ i 1) n cross (cons (cons 1 0) acc)))
+          ((fx= b 42)
+           (if (and (not cross) (fx< (fx+ i 1) n) (fx= (byte p (fx+ i 1)) 42))
+             (let ((j (skip-stars p (fx+ i 2) n)))
+               (if (and (fx< j n) (fx= (byte p j) 47))
+                 (let ((acc2 (if (and (not (null acc)) (fx= (car (car acc)) 4)) acc (cons (cons 4 0) acc))))
+                   (tokenize-glob-loop p (fx+ j 1) n cross acc2))
+                 (let ((acc2 (if (and (not (null acc)) (fx= (car (car acc)) 3)) acc (cons (cons 3 0) acc))))
+                   (tokenize-glob-loop p j n cross acc2))))
+             (let* ((j (skip-stars p (fx+ i 1) n))
+                    (kind (if cross 3 2))
+                    (acc2 (if (and (not (null acc)) (fx= (car (car acc)) kind)) acc (cons (cons kind 0) acc))))
+               (tokenize-glob-loop p j n cross acc2))))
+          (t
+           (tokenize-glob-loop p (fx+ i 1) n cross (cons (cons 0 b) acc)))))))
+
+  ;; Advance index past consecutive '*' bytes (42).
+  (def- skip-stars ((p str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte p i) 42)) (skip-stars p (fx+ i 1) n) i))
+
+  ;; Update DP row for literal byte token (kind 0).
+  (def- dp-lit-loop ((txt str) (b i64) (j i64) (tn i64) (src i64) (dst i64) (dp !i64-vec)) -> !i64-vec
+    (if (fx> j tn)
+      dp
+      (let* ((ok (if (and (fx= (i64-vec-ref dp (fx+ src (fx- j 1))) 1)
+                          (fx= (byte txt (fx- j 1)) b))
+                   1
+                   0))
+             ((dp2 !i64-vec) (i64-vec-set dp (fx+ dst j) ok)))
+        (dp-lit-loop txt b (fx+ j 1) tn src dst dp2))))
+
+  ;; Update DP row for '?' token (kind 1).
+  (def- dp-qmark-loop ((txt str) (cross bool) (j i64) (tn i64) (src i64) (dst i64) (dp !i64-vec)) -> !i64-vec
+    (if (fx> j tn)
+      dp
+      (let* ((ch (byte txt (fx- j 1)))
+             (ok (if (and (fx= (i64-vec-ref dp (fx+ src (fx- j 1))) 1)
+                          (or cross (not (fx= ch 47))))
+                   1
+                   0))
+             ((dp2 !i64-vec) (i64-vec-set dp (fx+ dst j) ok)))
+        (dp-qmark-loop txt cross (fx+ j 1) tn src dst dp2))))
+
+  ;; Update DP row for '*' token (kind 2, cannot cross '/').
+  (def- dp-star-loop ((txt str) (j i64) (tn i64) (src i64) (dst i64) (dp !i64-vec)) -> !i64-vec
+    (if (fx> j tn)
+      dp
+      (let* ((from-prev (i64-vec-ref dp (fx+ src j)))
+             (from-left (and (fx= (i64-vec-ref dp (fx+ dst (fx- j 1))) 1)
+                             (not (fx= (byte txt (fx- j 1)) 47))))
+             (ok (if (or (fx= from-prev 1) from-left) 1 0))
+             ((dp2 !i64-vec) (i64-vec-set dp (fx+ dst j) ok)))
+        (dp-star-loop txt (fx+ j 1) tn src dst dp2))))
+
+  ;; Update DP row for '**' token (kind 3, crosses '/').
+  (def- dp-gstar-loop ((j i64) (tn i64) (src i64) (dst i64) (dp !i64-vec)) -> !i64-vec
+    (if (fx> j tn)
+      dp
+      (let* ((ok (if (or (fx= (i64-vec-ref dp (fx+ src j)) 1)
+                         (fx= (i64-vec-ref dp (fx+ dst (fx- j 1))) 1))
+                   1
+                   0))
+             ((dp2 !i64-vec) (i64-vec-set dp (fx+ dst j) ok)))
+        (dp-gstar-loop (fx+ j 1) tn src dst dp2))))
+
+  ;; Update DP row for '**/' token (kind 4, matches zero dirs or any prefix ending in '/').
+  (def- dp-gstardir-loop ((txt str) (j i64) (tn i64) (src i64) (dst i64) (seen i64) (dp !i64-vec))
+      -> !i64-vec
+    (if (fx> j tn)
+      dp
+      (let* ((pv (i64-vec-ref dp (fx+ src j)))
+             (is-sl (fx= (byte txt (fx- j 1)) 47))
+             (ok (if (or (fx= pv 1) (and is-sl (fx= seen 1))) 1 0))
+             (seen2 (if (or (fx= seen 1) (fx= pv 1)) 1 0))
+             ((dp2 !i64-vec) (i64-vec-set dp (fx+ dst j) ok)))
+        (dp-gstardir-loop txt (fx+ j 1) tn src dst seen2 dp2))))
+
+  ;; Advance double-buffered DP over all compiled glob tokens in O(P*S) time.
+  (def- dp-tokens-loop ((toks (list (pair i64 i64))) (txt str) (tn i64) (cross bool)
+                        (src i64) (dst i64) (dp !i64-vec)) -> bool
+    (if (null toks)
+      (fx= (i64-vec-ref dp (fx+ src tn)) 1)
+      (let* ((tk (car toks))
+             (kind (car tk))
+             (b (cdr tk))
+             (p0 (i64-vec-ref dp src))
+             ((dp1 !i64-vec) (cond
+                    ((fx= kind 0) (dp-lit-loop txt b 1 tn src dst (i64-vec-set dp dst 0)))
+                    ((fx= kind 1) (dp-qmark-loop txt cross 1 tn src dst (i64-vec-set dp dst 0)))
+                    ((fx= kind 2) (dp-star-loop txt 1 tn src dst (i64-vec-set dp dst p0)))
+                    ((fx= kind 3) (dp-gstar-loop 1 tn src dst (i64-vec-set dp dst p0)))
+                    (t (dp-gstardir-loop txt 1 tn src dst p0 (i64-vec-set dp dst p0))))))
+        (dp-tokens-loop (cdr toks) txt tn cross dst src dp1))))
+
+  ;; Shared non-backtracking O(P*S) glob matcher parameterized by whether '*' crosses '/'.
+  (def- glob-match-core ((pat str) (txt str) (cross bool)) -> bool
+    (let* ((tn (len txt))
+           (stride (fx+ tn 1))
+           (toks (tokenize-glob-loop pat 0 (len pat) cross nil))
+           ((dp0 !i64-vec) (i64-vec-set (i64-vec-make (fx* 2 stride) 0) 0 1)))
+      (dp-tokens-loop toks txt tn cross 0 stride dp0)))
+
+  ;; Match file path text against glob pattern ('*' and '?' exclude '/', '**' and '**/' cross '/').
+  (def glob-match-p ((pat str) (text str)) -> bool
+    (glob-match-core pat text nil))
+
+  ;; Match command text against glob pattern ('*' and '?' match any byte including '/').
+  (def cmd-glob-match-p ((pat str) (text str)) -> bool
+    (glob-match-core pat text t))
+
+  ;; True when effect symbol is one of 'allow, 'ask, or 'deny.
+  (def- valid-effect-p ((eff sym)) -> bool
+    (or (eq eff 'allow) (eq eff 'ask) (eq eff 'deny)))
+
+  ;; Parse rule string like "Bash(git status:*)" or "Edit(src/**)" or "Read" with effect.
+  (def parse-perm-rule ((effect sym) (spec str)) -> (res/Result PermRule str)
+    (if (not (valid-effect-p effect))
+      (res/Err "invalid permission effect")
+      (let* ((s (trim-ws spec))
+             (n (len s)))
+        (if (fx= n 0)
+          (res/Err "empty permission rule")
+          (let ((lp (string-find s "(" 0)))
+            (cond
+              ((fx< lp 0) (res/Ok (make-permrule effect (norm-key s) "*")))
+              ((or (fx= lp 0) (not (fx= (byte s (fx- n 1)) 41)))
+               (res/Err "malformed permission rule parentheses"))
+              (t
+               (let ((tool (norm-key (sub s 0 lp)))
+                     (pat (trim-ws (sub s (fx+ lp 1) (fx- n 1)))))
+                 (if (fx= (len tool) 0)
+                   (res/Err "empty tool name in rule")
+                   (res/Ok (make-permrule effect tool (if (fx= (len pat) 0) "*" pat))))))))))))
+
+  ;; True when tool name is a built-in read-only inspection tool.
+  (def read-only-tool-p ((tool str)) -> bool
+    (let ((tname (norm-key tool)))
+      (or (equal tname "read")
+          (equal tname "read_file")
+          (equal tname "glob")
+          (equal tname "grep")
+          (equal tname "search")
+          (equal tname "list")
+          (equal tname "list_dir")
+          (equal tname "ls")
+          (equal tname "stat")
+          (equal tname "recall")
+          (equal tname "git_status")
+          (equal tname "git_diff")
+          (equal tname "git_log")
+          (equal tname "repo_map")
+          (equal tname "codegraph")
+          (equal tname "inspect"))))
+
+  ;; True when tool name is a shell/command execution tool using command-prefix globs.
+  (def- shell-tool-p ((tool str)) -> bool
+    (let ((tname (norm-key tool)))
+      (or (equal tname "bash")
+          (equal tname "shell")
+          (equal tname "exec")
+          (equal tname "run_command"))))
+
+  ;; True when command text contains shell chaining, substitution, or newline metacharacters.
+  (def- has-shell-meta-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 59) (fx= b 38) (fx= b 124) (fx= b 96)
+                (fx= b 10) (fx= b 13)
+                (and (fx= b 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 40)))
+          t
+          (has-shell-meta-loop s (fx+ i 1) n)))))
+
+  ;; True when arg matches a command prefix rule like "git status:*" at a word boundary.
+  ;; When reject-meta is true ('allow rules), shell chaining/substitution metacharacters fail closed.
+  (def- match-cmd-prefix-p ((prefix str) (arg str) (reject-meta bool)) -> bool
+    (let ((pn (len prefix))
+          (an (len arg)))
+      (cond
+        ((and reject-meta (has-shell-meta-loop arg 0 an)) nil)
+        ((fx= pn 0) t)
+        ((fx< an pn) nil)
+        ((not (string-eq-at arg 0 prefix)) nil)
+        ((fx= an pn) t)
+        (t (let ((next-b (byte arg pn)))
+             (or (fx= next-b 32) (fx= next-b 9)))))))
+
+  ;; True when rule's tool and pattern match (tool, arg).
+  (def- rule-matches-p ((r PermRule) (tool str) (arg str)) -> bool
+    (let ((rt (norm-key (permrule-tool r)))
+          (tn (norm-key tool))
+          (pat (permrule-pattern r))
+          (ta (trim-ws arg))
+          (is-allow (eq (permrule-effect r) 'allow)))
+      (cond
+        ((not (or (equal rt "*") (equal rt tn))) nil)
+        ((or (fx= (len pat) 0) (equal pat "*") (equal pat "**")) t)
+        ((shell-tool-p tn)
+         (let ((pn (len pat)))
+           (if (and (fx>= pn 2) (string-eq-at pat (fx- pn 2) ":*"))
+             (match-cmd-prefix-p (trim-ws (sub pat 0 (fx- pn 2))) ta is-allow)
+             (cmd-glob-match-p pat ta))))
+        (t (glob-match-p pat ta)))))
+
+  ;; Accumulate matching rule effects with strict priority: 'deny > 'ask > 'allow.
+  (def- eval-rules-loop ((rules (list PermRule)) (tool str) (arg str)
+                         (has-deny bool) (has-ask bool) (has-allow bool)) -> sym
+    (cond
+      (has-deny 'deny)
+      ((null rules)
+       (cond
+         (has-ask 'ask)
+         (has-allow 'allow)
+         ((read-only-tool-p tool) 'allow)
+         (t 'deny)))
+      ((rule-matches-p (car rules) tool arg)
+       (let ((eff (permrule-effect (car rules))))
+         (eval-rules-loop (cdr rules) tool arg
+           (or has-deny (eq eff 'deny))
+           (or has-ask (eq eff 'ask))
+           (or has-allow (eq eff 'allow)))))
+      (t (eval-rules-loop (cdr rules) tool arg has-deny has-ask has-allow))))
+
+  ;; Evaluate tool permission with deny > ask > allow priority; defaults to 'deny for unknown mutating tools.
+  (def eval-tool-permission ((rules (list PermRule)) (tool str) (arg str)) -> sym
+    (eval-rules-loop rules tool arg nil nil nil))
+
+  ;; Normalize operational mode string to 'plan, 'act, 'architect, or 'review (unknown defaults to 'plan).
+  (def normalize-op-mode ((s str)) -> sym
+    (let ((m (norm-key s)))
+      (cond
+        ((or (equal m "act") (equal m "build") (equal m "code") (equal m "execute")) 'act)
+        ((or (equal m "architect") (equal m "design")) 'architect)
+        ((or (equal m "review") (equal m "audit")) 'review)
+        (t 'plan))))
+
+  ;; True when operational mode allows invoking tool (strict read-only wall in 'plan and 'review).
+  (def mode-allows-tool-p ((mode sym) (tool str)) -> bool
+    (cond
+      ((eq mode 'act) t)
+      ((eq mode 'architect)
+       (or (read-only-tool-p tool) (equal (norm-key tool) "spawn_subagent")))
+      (t (read-only-tool-p tool))))
+
+  ;; Normalize approval preset string to 'untrusted, 'on-failure, 'on-request, or 'never.
+  (def normalize-approval-preset ((s str)) -> sym
+    (let ((p (norm-key s)))
+      (cond
+        ((equal p "never") 'never)
+        ((or (equal p "on-request") (equal p "on_request")) 'on-request)
+        ((or (equal p "on-failure") (equal p "on_failure")) 'on-failure)
+        (t 'untrusted))))
+
+  ;; Compute granular approval decision ('allow | 'ask | 'deny) honoring mode, rules, and preset.
+  ;; Never auto-approves 'deny rules or tools blocked by the active operational mode wall.
+  (def approval-decision ((mode sym) (preset sym) (rules (list PermRule))
+                          (tool str) (arg str)) -> sym
+    (let ((perm (eval-tool-permission rules tool arg)))
+      (cond
+        ((eq perm 'deny) 'deny)
+        ((not (mode-allows-tool-p mode tool)) 'deny)
+        ((eq preset 'never) 'allow)
+        ((eq preset 'on-request) perm)
+        ((eq preset 'on-failure)
+         (if (or (eq perm 'allow) (read-only-tool-p tool)) 'allow 'ask))
+        (t (if (and (eq perm 'allow) (read-only-tool-p tool)) 'allow 'ask)))))
+
+  ;; Clamp negative integer inputs safely to 0.
+  (def- clamp-nn ((v i64)) -> i64
+    (if (fx< v 0) 0 v))
+
+  ;; Evaluate one budget dimension returning 'ok, 'warn (>= 80%), or 'stop (>= 100%).
+  ;; Limits <= 0 disable the dimension. Overflow-safe ceil(limit * 4 / 5) threshold check.
+  (def- check-dim ((limit i64) (used i64)) -> sym
+    (let ((lim (clamp-nn limit))
+          (u (clamp-nn used)))
+      (cond
+        ((fx<= lim 0) 'ok)
+        ((fx>= u lim) 'stop)
+        (t
+         (let* ((q (fx/ lim 5))
+                (r (fxmod lim 5))
+                (warn-at (fx+ (fx* q 4) (fx/ (fx+ (fx* r 4) 4) 5))))
+           (if (fx>= u warn-at) 'warn 'ok))))))
+
+  ;; Severity rank helper: 'ok=0, 'warn=1, 'stop=2.
+  (def- status-rank ((st sym)) -> i64
+    (cond
+      ((eq st 'stop) 2)
+      ((eq st 'warn) 1)
+      (t 0)))
+
+  ;; Pick the worse (higher severity) budget verdict and its dimension name.
+  (def- worse-dim ((cur-st sym) (cur-name str) (cand-st sym) (cand-name str)) -> (tuple sym str)
+    (if (fx> (status-rank cand-st) (status-rank cur-st))
+      (vec cand-st cand-name)
+      (vec cur-st cur-name)))
+
+  ;; Check hard execution budget ceiling and return (vec status dimension).
+  ;; status is 'ok, 'warn (>= 80%), or 'stop (>= 100%); negative inputs are clamped safely.
+  (def budget-ceiling-detail ((limits BudgetLimits) (usage BudgetUsage)) -> (tuple sym str)
+    (let* ((s-turns (check-dim (budgetlimits-max-turns limits) (budgetusage-turns usage)))
+           (s-toks (check-dim (budgetlimits-max-tokens limits) (budgetusage-tokens usage)))
+           (s-usd (check-dim (budgetlimits-max-micro-usd limits) (budgetusage-micro-usd usage)))
+           (d0 (vec s-turns (if (eq s-turns 'ok) "none" "turns")))
+           (d1 (worse-dim (at d0 0) (at d0 1) s-toks "tokens")))
+      (worse-dim (at d1 0) (at d1 1) s-usd "micro-usd")))
+
+  ;; Check hard execution budget ceiling returning 'ok, 'warn (>= 80%), or 'stop (>= 100%).
+  (def check-budget-ceiling ((limits BudgetLimits) (usage BudgetUsage)) -> sym
+    (at (budget-ceiling-detail limits usage) 0)))

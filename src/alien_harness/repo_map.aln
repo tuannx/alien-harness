@@ -1,0 +1,493 @@
+;;; src/alien_harness/repo_map.aln -- Pure O(N) multi-language repo mapper and path scorer
+;;; Verifies cleanly with --strict-types --caps none. Zero regex backtracking, zero quadratic concat.
+
+(module alien_harness.repo_map
+  (export
+    RepoFile make-repofile repofile-path repofile-content
+    RepoSymbol make-reposymbol reposymbol-path reposymbol-lang
+    reposymbol-kind reposymbol-name reposymbol-line reposymbol-sig
+    RankedSymbol make-rankedsymbol rankedsymbol-sym rankedsymbol-refs
+    detect-lang extract-file-symbols rank-repo-symbols format-repo-map fuzzy-score-path)
+
+  (struct RepoFile
+    (path str)
+    (content str))
+
+  (struct RepoSymbol
+    (path str)
+    (lang sym)
+    (kind str)
+    (name str)
+    (line i64)
+    (sig str))
+
+  (struct RankedSymbol
+    (sym RepoSymbol)
+    (refs i64))
+
+  ;; Maximum bytes inspected per line for keyword and signature extraction.
+  (def- max-line-scan () -> i64 512)
+
+  ;; Maximum signature length stored per symbol.
+  (def- max-sig-len () -> i64 120)
+
+  ;; Maximum symbols extracted from a single file.
+  (def- max-syms-per-file () -> i64 256)
+
+  ;; True when byte is ASCII space or tab.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; True when byte is ASCII digit 0-9.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when byte is ASCII alpha A-Z or a-z.
+  (def- alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True when byte is valid in an identifier (with optional hyphen for Lisp symbols).
+  (def- ident-byte-p ((b i64) (allow-dash bool)) -> bool
+    (or (alpha-p b) (digit-p b) (fx= b 95) (and allow-dash (fx= b 45))))
+
+  ;; True when byte is a path segment separator or word boundary.
+  (def- boundary-p ((b i64)) -> bool
+    (or (fx= b 47) (fx= b 95) (fx= b 45) (fx= b 46)))
+
+  ;; Find the last index of byte target in s[0..n), or -1 if absent.
+  (def- last-byte-idx ((s str) (i i64) (target i64) (best i64)) -> i64
+    (cond
+      ((fx< i 0) best)
+      ((fx= (byte s i) target) i)
+      (t (last-byte-idx s (fx- i 1) target best))))
+
+  ;; Compare two strings strictly ascending by ASCII byte order.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when string a sorts strictly before string b.
+  (def- str-lt-p ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Find last '.' index strictly after the last '/', or -1 if absent.
+  (def- find-ext-dot ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) -1)
+      ((fx= (byte s i) 46) i)
+      (t (find-ext-dot s (fx- i 1)))))
+
+  ;; Detect source language symbol from a file path extension (case-insensitive).
+  (def detect-lang ((path str)) -> sym
+    (let* ((n (len path))
+           (dot (find-ext-dot path (fx- n 1))))
+      (if (fx< dot 0)
+        'unknown
+        (let ((ext (string-downcase (sub path dot n))))
+          (cond
+            ((equal ext ".aln") 'aln)
+            ((equal ext ".als") 'als)
+            ((equal ext ".kt") 'kt)
+            ((equal ext ".java") 'java)
+            ((equal ext ".ts") 'ts)
+            ((equal ext ".tsx") 'tsx)
+            ((equal ext ".js") 'js)
+            ((equal ext ".jsx") 'jsx)
+            ((equal ext ".py") 'py)
+            ((equal ext ".rs") 'rs)
+            ((equal ext ".go") 'go)
+            ((equal ext ".c") 'c)
+            ((equal ext ".h") 'h)
+            (t 'unknown))))))
+
+  ;; Advance past ASCII spaces and tabs starting at i within [0..hi).
+  (def- skip-ws ((s str) (i i64) (hi i64)) -> i64
+    (if (and (fx< i hi) (ws-p (byte s i))) (skip-ws s (fx+ i 1) hi) i))
+
+  ;; Advance past identifier bytes starting at i within [0..hi).
+  (def- scan-ident-end ((s str) (i i64) (hi i64) (allow-dash bool)) -> i64
+    (if (and (fx< i hi) (ident-byte-p (byte s i) allow-dash))
+      (scan-ident-end s (fx+ i 1) hi allow-dash)
+      i))
+
+  ;; Trim trailing CR and spaces/tabs within [lo..hi).
+  (def- trim-end ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo)
+             (let ((b (byte s (fx- hi 1))))
+               (or (fx= b 13) (ws-p b))))
+      (trim-end s lo (fx- hi 1))
+      hi))
+
+  ;; Build a compact signature slice from s[lo..hi), capped at max-sig-len bytes.
+  (def- make-sig ((s str) (lo i64) (hi i64)) -> str
+    (let* ((end1 (trim-end s lo hi))
+           (lim (fx+ lo (max-sig-len)))
+           (end2 (if (fx> end1 lim) lim end1)))
+      (sub s lo end2)))
+
+  ;; True when word matches any string in a short modifier list.
+  (def- word-in-p ((w str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal w (car xs)) t)
+      (t (word-in-p w (cdr xs)))))
+
+  ;; Return non-empty identifier starting at pos (skipping one optional leading '('), or "".
+  (def- read-name ((s str) (pos i64) (hi i64) (allow-dash bool)) -> str
+    (let* ((p0 (skip-ws s pos hi))
+           (p1 (if (and (fx< p0 hi) (fx= (byte s p0) 40)) (skip-ws s (fx+ p0 1) hi) p0))
+           (p2 (if (and (fx< p1 hi) (fx= (byte s p1) 42)) (fx+ p1 1) p1))
+           (e (scan-ident-end s p2 hi allow-dash)))
+      (sub s p2 e)))
+
+  ;; Skip a balanced paren group (e.g. Go receiver or Rust pub(crate)) starting at i.
+  (def- skip-paren-group ((s str) (i i64) (hi i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i hi) i)
+      ((fx= (byte s i) 40) (skip-paren-group s (fx+ i 1) hi (fx+ depth 1)))
+      ((fx= (byte s i) 41)
+       (if (fx<= depth 1) (fx+ i 1) (skip-paren-group s (fx+ i 1) hi (fx- depth 1))))
+      (t (skip-paren-group s (fx+ i 1) hi depth))))
+
+  ;; Scan a dotted module name (e.g. demo.core) starting at pos within [0..hi).
+  (def- read-module-name ((s str) (pos i64) (hi i64)) -> str
+    (let* ((p0 (skip-ws s pos hi))
+           (e (scan-mod-end s p0 hi)))
+      (sub s p0 e)))
+
+  ;; Advance past module-name bytes (identifier bytes plus '.').
+  (def- scan-mod-end ((s str) (i i64) (hi i64)) -> i64
+    (if (and (fx< i hi) (or (ident-byte-p (byte s i) t) (fx= (byte s i) 46)))
+      (scan-mod-end s (fx+ i 1) hi)
+      i))
+
+  ;; Extract a (kind . name) pair from an Alien (.aln/.als) line, or ("" . "").
+  (def- parse-aln-line ((s str) (lo i64) (hi i64)) -> (pair str str)
+    (if (or (fx>= lo hi) (not (fx= (byte s lo) 40)))
+      (cons "" "")
+        (let* ((k0 (skip-ws s (fx+ lo 1) hi))
+               (k1 (scan-ident-end s k0 hi t))
+               (kw (sub s k0 k1)))
+          (cond
+            ((equal kw "module") (cons kw (read-module-name s k1 hi)))
+            ((word-in-p kw (list "def" "def-" "struct" "data"))
+             (cons kw (read-name s k1 hi t)))
+            (t (cons "" ""))))))
+
+  ;; Skip leading Kotlin/Java modifiers and extract class/interface/object/fun symbol.
+  (def- parse-kt-line ((s str) (pos i64) (hi i64) (depth i64)) -> (pair str str)
+    (if (fx> depth 8)
+      (cons "" "")
+      (let* ((p0 (skip-ws s pos hi))
+             (p1 (scan-ident-end s p0 hi nil))
+             (kw (sub s p0 p1)))
+        (cond
+          ((fx= (len kw) 0) (cons "" ""))
+          ((word-in-p kw (list "class" "interface" "object" "fun"))
+           (cons kw (read-name s p1 hi nil)))
+          ((word-in-p kw (list "public" "private" "protected" "internal" "abstract"
+                               "final" "open" "sealed" "data" "inline" "suspend"
+                               "override" "static" "const" "lateinit" "enum" "annotation"))
+           (parse-kt-line s p1 hi (fx+ depth 1)))
+          (t (cons "" ""))))))
+
+  ;; Extract TS/JS symbol (function, class, interface, export const, export function/class/interface).
+  (def- parse-ts-line ((s str) (pos i64) (hi i64) (exported bool) (depth i64)) -> (pair str str)
+    (if (fx> depth 6)
+      (cons "" "")
+      (let* ((p0 (skip-ws s pos hi))
+             (p1 (scan-ident-end s p0 hi nil))
+             (kw (sub s p0 p1)))
+        (cond
+          ((fx= (len kw) 0) (cons "" ""))
+          ((equal kw "export") (parse-ts-line s p1 hi t (fx+ depth 1)))
+          ((or (equal kw "default") (equal kw "async") (equal kw "declare") (equal kw "abstract"))
+           (parse-ts-line s p1 hi exported (fx+ depth 1)))
+          ((and exported (equal kw "const"))
+           (cons "export const" (read-name s p1 hi nil)))
+          ((word-in-p kw (list "function" "class" "interface"))
+           (cons kw (read-name s p1 hi nil)))
+          (t (cons "" ""))))))
+
+  ;; Extract Python symbol (def, async def, class).
+  (def- parse-py-line ((s str) (pos i64) (hi i64)) -> (pair str str)
+    (let* ((p0 (skip-ws s pos hi))
+           (p1 (scan-ident-end s p0 hi nil))
+           (kw (sub s p0 p1)))
+      (cond
+        ((equal kw "async") (parse-py-line s p1 hi))
+        ((word-in-p kw (list "def" "class")) (cons kw (read-name s p1 hi nil)))
+        (t (cons "" "")))))
+
+  ;; Extract Rust symbol (fn, struct, enum, trait) skipping pub/async/unsafe qualifiers.
+  (def- parse-rs-line ((s str) (pos i64) (hi i64) (depth i64)) -> (pair str str)
+    (if (fx> depth 6)
+      (cons "" "")
+      (let* ((p0 (skip-ws s pos hi))
+             (p1 (scan-ident-end s p0 hi nil))
+             (kw (sub s p0 p1)))
+        (cond
+          ((fx= (len kw) 0) (cons "" ""))
+          ((equal kw "pub")
+           (let* ((q0 (skip-ws s p1 hi))
+                  (q1 (if (and (fx< q0 hi) (fx= (byte s q0) 40))
+                        (skip-paren-group s q0 hi 0)
+                        p1)))
+             (parse-rs-line s q1 hi (fx+ depth 1))))
+          ((word-in-p kw (list "async" "unsafe" "const" "default"))
+           (parse-rs-line s p1 hi (fx+ depth 1)))
+          ((word-in-p kw (list "fn" "struct" "enum" "trait"))
+           (cons kw (read-name s p1 hi nil)))
+          (t (cons "" ""))))))
+
+  ;; Extract Go symbol (func with optional receiver, type).
+  (def- parse-go-line ((s str) (pos i64) (hi i64)) -> (pair str str)
+    (let* ((p0 (skip-ws s pos hi))
+           (p1 (scan-ident-end s p0 hi nil))
+           (kw (sub s p0 p1)))
+      (cond
+        ((equal kw "func")
+         (let* ((q0 (skip-ws s p1 hi))
+                (q1 (if (and (fx< q0 hi) (fx= (byte s q0) 40))
+                      (skip-paren-group s q0 hi 0)
+                      p1)))
+           (cons "func" (read-name s q1 hi nil))))
+        ((equal kw "type") (cons "type" (read-name s p1 hi nil)))
+        (t (cons "" "")))))
+
+  ;; Dispatch line symbol extraction for the detected language (non-code/comment lines yield empty).
+  (def- parse-line-for-lang ((s str) (lo i64) (hi i64) (lang sym)) -> (pair str str)
+    (cond
+      ((or (eq lang 'aln) (eq lang 'als)) (parse-aln-line s lo hi))
+      ((or (eq lang 'kt) (eq lang 'java)) (parse-kt-line s lo hi 0))
+      ((or (eq lang 'ts) (eq lang 'tsx) (eq lang 'js) (eq lang 'jsx)) (parse-ts-line s lo hi nil 0))
+      ((eq lang 'py) (parse-py-line s lo hi))
+      ((eq lang 'rs) (parse-rs-line s lo hi 0))
+      ((eq lang 'go) (parse-go-line s lo hi))
+      (t (cons "" ""))))
+
+  ;; Scan file content line-by-line in O(N) using string-find for newlines.
+  (def- extract-loop ((path str) (lang sym) (s str) (i i64) (n i64) (line i64)
+                       (count i64) (acc (list RepoSymbol))) -> (list RepoSymbol)
+    (if (or (fx>= i n) (fx>= count (max-syms-per-file)))
+      (reverse acc)
+      (let* ((nl (string-find s "\n" i))
+             (eol (if (fx< nl 0) n nl))
+             (cap (fx+ i (max-line-scan)))
+             (scan-hi (if (fx> eol cap) cap eol))
+             (lo (skip-ws s i scan-hi))
+             (pr (parse-line-for-lang s lo scan-hi lang))
+             (kind (car pr))
+             (nm (cdr pr))
+             (next-i (if (fx< nl 0) n (fx+ nl 1))))
+        (if (and (fx> (len kind) 0) (fx> (len nm) 0))
+          (let ((symrec (make-reposymbol path lang kind nm line (make-sig s lo scan-hi))))
+            (extract-loop path lang s next-i n (fx+ line 1) (fx+ count 1) (cons symrec acc)))
+          (extract-loop path lang s next-i n (fx+ line 1) count acc)))))
+
+  ;; Extract top-level and member symbol definitions with 1-based line numbers from file content.
+  (def extract-file-symbols ((path str) (content str)) -> (list RepoSymbol)
+    (extract-loop path (detect-lang path) content 0 (len content) 1 0 nil))
+
+  ;; Collect all symbols across files and register names (len >= 2) into def-set.
+  (def- collect-all-syms ((files (list RepoFile)) (def-set (map str bool)) (acc (list RepoSymbol)))
+      -> (pair (list RepoSymbol) (map str bool))
+    (if (null files)
+      (cons (reverse acc) def-set)
+      (let* ((f (car files))
+             (syms (extract-file-symbols (repofile-path f) (repofile-content f)))
+             (pr (register-syms syms def-set acc)))
+        (collect-all-syms (cdr files) (cdr pr) (car pr)))))
+
+  ;; Append extracted symbols onto acc and record each symbol name in def-set.
+  (def- register-syms ((syms (list RepoSymbol)) (def-set (map str bool)) (acc (list RepoSymbol)))
+      -> (pair (list RepoSymbol) (map str bool))
+    (if (null syms)
+      (cons acc def-set)
+      (let ((sr (car syms)))
+        (register-syms (cdr syms) (map-put def-set (reposymbol-name sr) t) (cons sr acc)))))
+
+  ;; Count identifier occurrences matching def-set in one file content buffer.
+  (def- count-refs-in-str ((s str) (i i64) (n i64) (allow-dash bool)
+                           (def-set (map str bool)) (counts (map str i64))) -> (map str i64)
+    (cond
+      ((fx>= i n) counts)
+      ((ident-byte-p (byte s i) allow-dash)
+       (let* ((e (scan-ident-end s (fx+ i 1) n allow-dash))
+              (wlen (fx- e i)))
+         (if (and (fx>= wlen 2) (fx<= wlen 128))
+           (let ((tok (sub s i e)))
+             (if (map-get def-set tok)
+               (let ((cur (map-get counts tok)))
+                 (count-refs-in-str s e n allow-dash def-set
+                                    (map-put counts tok (fx+ (if (null cur) 0 cur) 1))))
+               (count-refs-in-str s e n allow-dash def-set counts)))
+           (count-refs-in-str s e n allow-dash def-set counts))))
+      (t (count-refs-in-str s (fx+ i 1) n allow-dash def-set counts))))
+
+  ;; Count identifier occurrences across all files.
+  (def- count-refs-all ((files (list RepoFile)) (def-set (map str bool)) (counts (map str i64)))
+      -> (map str i64)
+    (if (null files)
+      counts
+      (let* ((f (car files))
+             (lang (detect-lang (repofile-path f)))
+             (allow-dash (or (eq lang 'aln) (eq lang 'als)))
+             (c (repofile-content f))
+             (c2 (count-refs-in-str c 0 (len c) allow-dash def-set counts)))
+        (count-refs-all (cdr files) def-set c2))))
+
+  ;; Pair each symbol with its counted reference total.
+  (def- attach-refs ((syms (list RepoSymbol)) (counts (map str i64)) (acc (list RankedSymbol)))
+      -> (list RankedSymbol)
+    (if (null syms)
+      acc
+      (let* ((sr (car syms))
+             (c (map-get counts (reposymbol-name sr)))
+             (n (if (null c) 0 c)))
+        (attach-refs (cdr syms) counts (cons (make-rankedsymbol sr n) acc)))))
+
+  ;; True when RankedSymbol a should sort before b (refs desc, path asc, line asc, name asc).
+  (def- ranked-before-p ((a RankedSymbol) (b RankedSymbol)) -> bool
+    (let ((ra (rankedsymbol-refs a))
+          (rb (rankedsymbol-refs b)))
+      (cond
+        ((fx> ra rb) t)
+        ((fx< ra rb) nil)
+        (t
+          (let* ((sa (rankedsymbol-sym a))
+                 (sb (rankedsymbol-sym b))
+                 (pa (reposymbol-path sa))
+                 (pb (reposymbol-path sb)))
+            (cond
+              ((str-lt-p pa pb) t)
+              ((str-lt-p pb pa) nil)
+              ((fx< (reposymbol-line sa) (reposymbol-line sb)) t)
+              ((fx> (reposymbol-line sa) (reposymbol-line sb)) nil)
+              (t (str-lt-p (reposymbol-name sa) (reposymbol-name sb)))))))))
+
+  ;; Merge two sorted RankedSymbol lists into one sorted list.
+  (def- merge-ranked ((a (list RankedSymbol)) (b (list RankedSymbol)) (acc (list RankedSymbol)))
+      -> (list RankedSymbol)
+    (cond
+      ((null a) (reverse (append-rev b acc)))
+      ((null b) (reverse (append-rev a acc)))
+      ((ranked-before-p (car a) (car b))
+       (merge-ranked (cdr a) b (cons (car a) acc)))
+      (t (merge-ranked a (cdr b) (cons (car b) acc)))))
+
+  ;; Push all elements of xs onto acc in reverse order.
+  (def- append-rev ((xs (list RankedSymbol)) (acc (list RankedSymbol))) -> (list RankedSymbol)
+    (if (null xs) acc (append-rev (cdr xs) (cons (car xs) acc))))
+
+  ;; Split xs into two halves (left . right) for merge sort.
+  (def- split-ranked ((xs (list RankedSymbol)) (a (list RankedSymbol)) (b (list RankedSymbol)))
+      -> (pair (list RankedSymbol) (list RankedSymbol))
+    (cond
+      ((null xs) (cons a b))
+      ((null (cdr xs)) (cons (cons (car xs) a) b))
+      (t (split-ranked (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Deterministically merge-sort RankedSymbol entries in O(K log K).
+  (def- sort-ranked ((xs (list RankedSymbol))) -> (list RankedSymbol)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-ranked xs nil nil)))
+        (merge-ranked (sort-ranked (car halves)) (sort-ranked (cdr halves)) nil))))
+
+  ;; Take at most k items from a RankedSymbol list.
+  (def- take-ranked ((xs (list RankedSymbol)) (k i64) (acc (list RankedSymbol)))
+      -> (list RankedSymbol)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-ranked (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Extract, count cross-file identifier references, and deterministically rank top repo symbols.
+  (def rank-repo-symbols ((files (list RepoFile)) (max-symbols i64)) -> (list RankedSymbol)
+    (if (null files)
+      nil
+      (let* ((collected (collect-all-syms files (map) nil))
+             (syms (car collected))
+             (def-set (cdr collected)))
+        (if (null syms)
+          nil
+          (let* ((counts (count-refs-all files def-set (map)))
+                 (ranked (attach-refs syms counts nil)))
+            (take-ranked (sort-ranked ranked) max-symbols nil))))))
+
+  ;; Append formatted repo-map lines into !strbuf without exceeding max-bytes.
+  (def- format-map-loop ((xs (list RankedSymbol)) (used i64) (max-bytes i64) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((rs (car xs))
+             (sr (rankedsymbol-sym rs))
+             (line (cat (reposymbol-path sr) ":" (number-to-string (reposymbol-line sr))
+                        " " (reposymbol-kind sr) " " (reposymbol-name sr) "\n"))
+             (llen (len line)))
+        (if (fx> (fx+ used llen) max-bytes)
+          (strbuf-to-str sb)
+          (format-map-loop (cdr xs) (fx+ used llen) max-bytes (strbuf-push-str! sb line))))))
+
+  ;; Render a compact deterministic repo map strictly bounded by max-tokens (estimated chars/4).
+  (def format-repo-map ((ranked (list RankedSymbol)) (max-tokens i64)) -> str
+    (if (null ranked)
+      ""
+      (format-map-loop ranked 0 (fx* max-tokens 4) (strbuf-new 256))))
+
+  ;; Return the lowercase basename slice of a path.
+  (def- path-basename ((s str)) -> str
+    (let ((slash (last-byte-idx s (fx- (len s) 1) 47 -1)))
+      (sub s (fx+ slash 1) (len s))))
+
+  ;; Score a single-pass subsequence match of q in cand, returning 0 if not a subsequence.
+  (def- subseq-score ((q str) (qn i64) (qi i64) (c str) (cn i64) (ci i64)
+                      (streak i64) (first-pos i64) (score i64)) -> i64
+    (cond
+      ((fx>= qi qn)
+       (let* ((span (fx- ci first-pos))
+              (tight (fx/ (fx* qn 120) span))
+              (pos-pen (if (fx> first-pos 24) 24 first-pos))
+              (raw (fx+ (fx+ 100 score) (fx- tight pos-pen))))
+         (if (fx> raw 399) 399 raw)))
+      ((fx>= ci cn) 0)
+      ((fx= (byte q qi) (byte c ci))
+       (let* ((fp (if (fx< first-pos 0) ci first-pos))
+              (at-bnd (or (fx= ci 0) (boundary-p (byte c (fx- ci 1)))))
+              (bonus (fx+ (if at-bnd 20 0) (fx* streak 15))))
+         (subseq-score q qn (fx+ qi 1) c cn (fx+ ci 1) (fx+ streak 1) fp (fx+ score bonus))))
+      (t (subseq-score q qn qi c cn (fx+ ci 1) 0 first-pos score))))
+
+  ;; Fast O(N) subsequence/basename/prefix path scorer returning 0..1000.
+  (def fuzzy-score-path ((query str) (candidate str)) -> i64
+    (let* ((q (string-downcase query))
+           (c (string-downcase candidate))
+           (qn (len q))
+           (cn (len c)))
+      (if (or (fx= qn 0) (fx= cn 0) (fx> qn cn))
+        0
+        (let* ((base (path-basename c))
+               (bn (len base)))
+          (cond
+            ((equal q c) 1000)
+            ((equal q base) 950)
+            ((string-eq-at c 0 q) (fx+ 800 (fx/ (fx* qn 140) cn)))
+            ((string-eq-at base 0 q) (fx+ 720 (fx/ (fx* qn 180) bn)))
+            (t
+              (let ((bpos (string-find base q 0)))
+                (if (fx> bpos 0)
+                  (let* ((len-bonus (fx/ (fx* qn 120) bn))
+                         (pos-pen (if (fx> bpos 20) 20 bpos))
+                         (s (fx+ 600 (fx- len-bonus pos-pen))))
+                    (if (fx< s 600) 600 s))
+                  (let ((fpos (string-find c q 0)))
+                    (if (fx> fpos 0)
+                      (let* ((len-bonus (fx/ (fx* qn 160) cn))
+                             (pos-pen (if (fx> fpos 40) 40 fpos))
+                             (s (fx+ 400 (fx- len-bonus pos-pen))))
+                        (if (fx< s 400) 400 s))
+                      (subseq-score q qn 0 c cn 0 0 -1 0))))))))))))

@@ -31,6 +31,7 @@
   (import alien_harness.memory_ext :as mext)
   (import alien_harness.store :as store)
   (import alien_harness.fleet :as fl)
+  (import alien_harness.llm_cost :as lcost)
 
   ;; Maximum retained TurnMetric records in the EventBus rolling ring.
   (def- BUS-MAX-METRICS () -> i64 64)
@@ -434,15 +435,19 @@
                      ",\"aborted\":" (if (turnmetric-aborted m) "true" "false") "}")))
         (encode-metrics-arr-json (cdr ms) nil (strbuf-push-str! sb item)))))
 
-  ;; Encode metrics array plus cumulative totals as a JSON object string.
+  ;; Encode metrics array plus cumulative totals and cache hit rate (bps) as a JSON object string.
   (def- encode-metrics-payload-json ((ms (list TurnMetric))) -> str
-    (let ((tot (compute-metric-totals ms (make-metrictotals 0 0 0 0 0 0 0 0 0))))
+    (let* ((tot (compute-metric-totals ms (make-metrictotals 0 0 0 0 0 0 0 0 0)))
+           (bps (lcost/cache-hit-rate-bps (metrictotals-total-in tot)
+                  (metrictotals-total-cache-read tot)
+                  (metrictotals-total-cache-write tot))))
       (cat "{\"metrics\":" (encode-metrics-arr-json ms t (strbuf-push-str! (strbuf-new 256) "["))
         ",\"count\":" (str (metrictotals-count tot))
         ",\"total_in\":" (str (metrictotals-total-in tot))
         ",\"total_out\":" (str (metrictotals-total-out tot))
         ",\"total_cache_read\":" (str (metrictotals-total-cache-read tot))
         ",\"total_cache_write\":" (str (metrictotals-total-cache-write tot))
+        ",\"cache_hit_rate_bps\":" (str bps)
         ",\"total_cost_micro_usd\":" (str (metrictotals-total-cost tot))
         ",\"avg_latency_ms\":" (str (avg-latency-of tot)) "}")))
 

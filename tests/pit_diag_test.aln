@@ -1,0 +1,332 @@
+;;; tests/pit_diag_test.aln -- Unit, boundary, and benchmark suite for diag_engine.aln
+;;; Targets >= 9000 bps on alien-pit under -O2 and --gc-size 65536.
+
+(import alien_harness.diag_engine :as de)
+
+;; Assert condition ok and log failing case name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print-err (cat "[FAIL] " name)) nil)))
+
+;; Build repeated string via !strbuf.
+(def- rep-n ((piece str) (times i64) (sb !strbuf)) -> str
+  (if (fx<= times 0) (strbuf-to-str sb) (rep-n piece (fx- times 1) (strbuf-push-str! sb piece))))
+
+;; Build a string containing ASCII byte 1 (control byte < 32) for JSON escaping test.
+(def- make-ctl-msg () -> str
+  (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-new 8) "a"))
+         ((s2 !strbuf) (strbuf-push-byte! s1 1))
+         ((s3 !strbuf) (strbuf-push-byte! s2 32))
+         ((s4 !strbuf) (strbuf-push-byte! s3 98)))
+    (strbuf-to-str s4)))
+
+;; Test parse-diagnostics across Alien, Rust, Kotlin, TS, Python, Go/GCC, and edge cases.
+(def- test-parse-diags () -> bool !io
+  (let* ((raw (cat "LispError: Unbound variable: foo\r\n"
+                   "  --> src/a.aln:12:4\r\n"
+                   "TypeError: mismatch\n"
+                   "  --> src/b.aln:3:7\n"
+                   "error[E0382]: borrow moved\n"
+                   "  --> src/lib.rs:42:9\n"
+                   "warning[dead_code]: unused fn\n"
+                   "  --> src/lib.rs:50:1\n"
+                   "error: generic rust err\n"
+                   "  --> src/main.rs:8:2\n"
+                   "warning: generic rust warn\n"
+                   "  --> src/main.rs:9:3\n"
+                   "e: file:///app/Main.kt:15:6 unresolved ref\n"
+                   "w: file:///app/Main.kt:20:2 unused var\n"
+                   "src/ui.ts(10,5): error TS2322: bad type\n"
+                   "src/ui.ts(12,1): warning TS6133: unused\n"
+                   "src/ui.ts(13,2): note TS9999: info msg\n"
+                   "src/ts2.ts(2,3): plain msg\n"
+                   "src/ts3.ts(2,3): : leadcolon\n"
+                   "app.py:4:2: error: invalid syntax\n"
+                   "app.py:5: warning: deprecated call\n"
+                   "app.py:6:2bare\n"
+                   "srv.go:7:3: undefined: Foo\n"
+                   "srv.go:8:1: unused import\n"
+                   "srv.go:9:1: plain note\n"
+                   "cls.go:1:1: error at start\n"
+                   "cls.go:2:1: failed at start\n"
+                   "cls.go:3:1: warn at start\n"
+                   "--> orphan.rs:1:1\n"
+                   "noise line without location\n"
+                   "bad:0:1: zero line\n"
+                   "bad:1:0: zero col\n"
+                   "bad::msg\n"
+                   ":1:1: nopath\n"
+                   "a:\n"
+                   "a:1:\n"
+                   "error[]: empty\n"
+                   "warning[]: empty\n"
+                   "error[unclosed\n"
+                   "warning[unclosed\n"
+                   "(1,2): error TS1: bad\n"
+                   "a(0,1): error TS1: bad\n"
+                   "a(1,0): error TS1: bad\n"
+                   "a(1x): error TS1: bad\n"))
+         (ds (de/parse-diagnostics raw))
+         (d0 (car ds))
+         (d1 (car (cdr ds)))
+         (rs (de/filter-diagnostics-by-file ds "src/lib.rs"))
+         (rs0 (car rs))
+         (rs1 (car (cdr rs)))
+         (ui0 (car (de/filter-diagnostics-by-file ds "src/ui.ts")))
+         (ts2 (car (de/filter-diagnostics-by-file ds "src/ts2.ts")))
+         (ts3 (car (de/filter-diagnostics-by-file ds "src/ts3.ts")))
+         (py (de/filter-diagnostics-by-file ds "app.py"))
+         (go (de/filter-diagnostics-by-file ds "srv.go"))
+         (cl (de/filter-diagnostics-by-file ds "cls.go"))
+         (emp-rs (de/parse-diagnostics "error[]: empty\n  --> x.rs:1:1\nwarning[]: empty\n  --> y.rs:1:1\n"))
+         (cap-or (de/parse-diagnostics (rep-n "--> a.rs:1:1\n" 202 (strbuf-new 3000)))))
+    (and
+      (chk "pd-empty" (null (de/parse-diagnostics "")))
+      (chk "pd-count" (fx= (length ds) 24))
+      (chk "pd-alien-all" (and (equal (de/diagitem-tool d0) "alien")
+                               (eq (de/diagitem-severity d0) 'error)
+                               (equal (de/diagitem-code d0) "LispError")
+                               (equal (de/diagitem-path d0) "src/a.aln")
+                               (fx= (de/diagitem-line d0) 12)
+                               (fx= (de/diagitem-col d0) 4)
+                               (equal (de/diagitem-msg d0) "Unbound variable: foo")))
+      (chk "pd-typeerr-code" (equal (de/diagitem-code d1) "TypeError"))
+      (chk "pd-rust-err" (and (equal (de/diagitem-code rs0) "E0382")
+                              (equal (de/diagitem-msg rs0) "borrow moved")))
+      (chk "pd-rust-warn" (and (equal (de/diagitem-code rs1) "dead_code")
+                               (equal (de/diagitem-msg rs1) "unused fn")))
+      (chk "pd-kt-uri-strip" (fx= (length (de/filter-diagnostics-by-file ds "/app/Main.kt")) 2))
+      (chk "pd-ts-count" (fx= (length (de/filter-diagnostics-by-file ds "src/ui.ts")) 3))
+      (chk "pd-ts-fields" (and (equal (de/diagitem-code ui0) "error TS2322")
+                               (equal (de/diagitem-msg ui0) "bad type")))
+      (chk "pd-hdr-empty-br" (and (equal (de/diagitem-tool (car emp-rs)) "generic")
+                                  (equal (de/diagitem-tool (car (cdr emp-rs))) "generic")))
+      (chk "pd-exact-hdr" (equal (de/diagitem-tool (car (de/parse-diagnostics "LispError:\n  --> a.aln:1:1: err"))) "alien"))
+      (chk "pd-cap-orphan" (fx= (length cap-or) 200))
+      (chk "pd-ts-nocolon" (and (equal (de/diagitem-code ts2) "")
+                                (equal (de/diagitem-msg ts2) "plain msg")
+                                (eq (de/diagitem-severity ts2) 'info)))
+      (chk "pd-ts-leadcolon" (and (equal (de/diagitem-code ts3) "")
+                                  (equal (de/diagitem-msg ts3) ": leadcolon")))
+      (chk "pd-py-sev-msg" (and (fx= (length py) 3)
+                                (eq (de/diagitem-severity (car py)) 'error)
+                                (equal (de/diagitem-msg (car py)) "error: invalid syntax")
+                                (eq (de/diagitem-severity (car (cdr py))) 'warning)
+                                (equal (de/diagitem-msg (car (cdr (cdr py)))) "bare")))
+      (chk "pd-go-classify" (and (eq (de/diagitem-severity (car go)) 'error)
+                                 (eq (de/diagitem-severity (car (cdr go))) 'warning)
+                                 (eq (de/diagitem-severity (car (cdr (cdr go)))) 'info)))
+      (chk "pd-cls-idx0" (and (eq (de/diagitem-severity (car cl)) 'error)
+                              (eq (de/diagitem-severity (car (cdr cl))) 'error)
+                              (eq (de/diagitem-severity (car (cdr (cdr cl)))) 'warning)))
+      (chk "pd-orphan" (fx= (length (de/filter-diagnostics-by-file ds "orphan.rs")) 1))
+      (chk "pd-zero-col" (fx= (de/diagitem-col (car (de/filter-diagnostics-by-file ds "bad"))) 1))
+      (chk "pd-cap-200" (fx= (length (de/parse-diagnostics (rep-n "a.py:1:1: error: x\n" 210 (strbuf-new 4096)))) 200)))))
+
+;; Test LSP publishDiagnostics JSON parsing and JSON summary encoding.
+(def- test-lsp-json () -> bool !io
+  (let* ((lsp (cat "{\"method\":\"textDocument/publishDiagnostics\",\"params\":{"
+                   "\"uri\":\"file:///ws/foo.rs\",\"diagnostics\":["
+                   "{\"range\":{\"start\":{\"line\":3,\"character\":4}},"
+                   "\"severity\":1,\"code\":\"E001\",\"source\":\"rustc\","
+                   "\"message\":\"bad \\\"q\\\" \\\\ \\n \\r \\t } END\"},"
+                   "{\"range\":{\"start\":{\"line\":5,\"character\":0}},"
+                   "\"severity\":2,\"message\":\"warn msg\"},"
+                   "{\"line\":99,\"range\":{\"start\":{\"line\":2,\"character\":3}},\"message\":\"nested\"},"
+                   "{\"severity\":\"bad\",\"message\":\"info fallback\"},"
+                   "{\"message\":\"\"},"
+                   "{\"range\":{\"start\":{\"line\":6,\"character\":1}},"
+                   "\"severity\":3,\"message\":\"info msg\"}]}}"))
+         (items (de/parse-lsp-publish-diagnostics lsp))
+         (i0 (car items))
+         (ctl-d (list (de/make-diagitem "t" 'info "" "c.rs" 1 1 (make-ctl-msg))))
+         (enc (de/encode-lsp-diag-summary items 2))
+         (enc-full (de/encode-lsp-diag-summary items 10))
+         (enc-ctl (de/encode-lsp-diag-summary ctl-d 5)))
+    (and
+      (chk "lsp-empty" (null (de/parse-lsp-publish-diagnostics "{}")))
+      (chk "lsp-empty-uri" (null (de/parse-lsp-publish-diagnostics "{\"uri\":\"\",\"diagnostics\":[{\"message\":\"x\"}]}")))
+      (chk "lsp-no-uri" (null (de/parse-lsp-publish-diagnostics "{\"diagnostics\":[{\"message\":\"x\"}]}")))
+      (chk "lsp-no-colon" (null (de/parse-lsp-publish-diagnostics "{\"uri\" \"a\",\"diagnostics\":[]}")))
+      (chk "lsp-code-int" (equal (de/diagitem-code (car (de/parse-lsp-publish-diagnostics "{\"uri\":\"a\",\"diagnostics\":[{\"code\":1,\"message\":\"m\"}]}"))) ""))
+      (chk "lsp-no-diag" (null (de/parse-lsp-publish-diagnostics "{\"uri\":\"a.rs\"}")))
+      (chk "lsp-diag-idx0" (null (de/parse-lsp-publish-diagnostics "{\"diagnostics\":[],\"uri\":\"a.rs\"}")))
+      (chk "lsp-no-start-line" (fx= (de/diagitem-line (car (de/parse-lsp-publish-diagnostics "{\"uri\":\"a\",\"diagnostics\":[{\"line\":9,\"message\":\"m\"}]}"))) 10))
+      (chk "lsp-bad-uri" (null (de/parse-lsp-publish-diagnostics "{\"uri\":123,\"diagnostics\":[]}")))
+      (chk "lsp-no-arr" (null (de/parse-lsp-publish-diagnostics "{\"uri\":\"a\",\"diagnostics\":null}")))
+      (chk "lsp-nobra-outer" (null (de/parse-lsp-publish-diagnostics "{\"uri\":\"a\",\"message\":\"BAD\",\"diagnostics\":{}}")))
+      (chk "lsp-bad-obj" (null (de/parse-lsp-publish-diagnostics "{\"uri\":\"a\",\"diagnostics\":[{\"range\":{]}")))
+      (chk "enc-zero-items" (fx>= (string-find (de/encode-lsp-diag-summary items 0) "\"items\":[]" 0) 0))
+      (chk "enc-starts-obj" (fx>= (string-find enc "\"items\":[{\"" 0) 0))
+      (chk "lsp-count" (fx= (length items) 5))
+      (chk "lsp-path" (equal (de/diagitem-path i0) "/ws/foo.rs"))
+      (chk "lsp-line" (fx= (de/diagitem-line i0) 4))
+      (chk "lsp-col" (fx= (de/diagitem-col i0) 5))
+      (chk "lsp-sev-err" (eq (de/diagitem-severity i0) 'error))
+      (chk "lsp-code" (equal (de/diagitem-code i0) "E001"))
+      (chk "lsp-tool" (equal (de/diagitem-tool i0) "rustc"))
+      (chk "lsp-msg-exact" (equal (de/diagitem-msg i0) "bad \"q\" \\ \n \r \t } END"))
+      (chk "lsp-warn" (eq (de/diagitem-severity (car (cdr items))) 'warning))
+      (chk "lsp-nested-line" (fx= (de/diagitem-line (car (cdr (cdr items)))) 3))
+      (chk "lsp-fallback-err" (and (eq (de/diagitem-severity (car (cdr (cdr (cdr items))))) 'error)
+                                   (fx= (de/diagitem-line (car (cdr (cdr (cdr items))))) 1)
+                                   (equal (de/diagitem-tool (car (cdr (cdr (cdr items))))) "lsp")))
+      (chk "lsp-info" (eq (de/diagitem-severity (car (cdr (cdr (cdr (cdr items)))))) 'info))
+      (chk "enc-counts" (fx>= (string-find enc "\"count\":5,\"errors\":3,\"warnings\":1" 0) 0))
+      (chk "enc-cap-2" (fx< (string-find enc "info msg" 0) 0))
+      (chk "enc-full-has-info" (fx>= (string-find enc-full "info msg" 0) 0))
+      (chk "enc-escaped" (fx>= (string-find enc-full "\\\"q\\\" \\\\ \\n \\r \\t } END" 0) 0))
+      (chk "enc-ctl" (fx>= (string-find enc-ctl "\"message\":\"a  b\"" 0) 0)))))
+
+;; Test dedup-and-rank-diagnostics, filter-diagnostics-by-file, and format-repair-context.
+(def- test-rank-and-format () -> bool !io
+  (let* ((a (de/make-diagitem "t" 'warning "" "b.rs" 1 1 "w"))
+         (b (de/make-diagitem "t" 'error "E1" "a.rs" 2 2 "e2"))
+         (c (de/make-diagitem "t" 'error "E1" "a.rs" 2 2 "e2"))
+         (d (de/make-diagitem "t" 'error "E1" "a.rs" 1 1 "e1"))
+         (e (de/make-diagitem "t" 'error "E1" "a.rs" 1 3 "e3"))
+         (f (de/make-diagitem "t" 'error "E1" "a.rs" 1 3 "e0"))
+         (p1 (de/make-diagitem "t" 'error "E1" "a" 1 1 "pa"))
+         (p2 (de/make-diagitem "t" 'error "E1" "ab" 1 1 "pab"))
+         (g (de/make-diagitem "t" 'info "" "a.rs" 1 1 "i"))
+         (ranked (de/dedup-and-rank-diagnostics (list a b c d e f g)))
+         (rp (de/dedup-and-rank-diagnostics (list p2 p1)))
+         (one (list (de/make-diagitem "t" 'error "" "a.rs" 1 1 "x")))
+         (three (list (de/make-diagitem "t" 'error "" "a.rs" 1 1 "x")
+                      (de/make-diagitem "t" 'warning "" "b.rs" 1 1 "y")
+                      (de/make-diagitem "t" 'info "" "c.rs" 1 1 "z")))
+         (ctx-full (de/format-repair-context ranked 200))
+         (ctx-two (de/format-repair-context three 12)))
+    (and
+      (chk "dr-count" (fx= (length ranked) 6))
+      (chk "dr-order" (and (equal (de/diagitem-msg (car ranked)) "e1")
+                           (equal (de/diagitem-msg (car (cdr ranked))) "e0")
+                           (equal (de/diagitem-msg (car (cdr (cdr ranked)))) "e3")
+                           (equal (de/diagitem-msg (car (cdr (cdr (cdr ranked))))) "e2")
+                           (eq (de/diagitem-severity (car (cdr (cdr (cdr (cdr ranked)))))) 'warning)
+                           (eq (de/diagitem-severity (car (reverse ranked))) 'info)))
+      (chk "dr-pfx-order" (and (equal (de/diagitem-path (car rp)) "a")
+                               (equal (de/diagitem-path (car (cdr rp))) "ab")))
+      (chk "dr-line-2" (fx= (de/diagitem-line (car (de/dedup-and-rank-diagnostics (list b d)))) 1))
+      (chk "dr-line-2r" (fx= (de/diagitem-line (car (de/dedup-and-rank-diagnostics (list d b)))) 1))
+      (chk "dr-col-tie-rev" (equal (de/diagitem-msg (car (de/dedup-and-rank-diagnostics (list e f)))) "e0"))
+      (chk "dr-path-2" (equal (de/diagitem-path (car (de/dedup-and-rank-diagnostics
+                                                       (list (de/make-diagitem "t" 'error "" "b.rs" 1 1 "1")
+                                                             (de/make-diagitem "t" 'error "" "a.rs" 1 1 "2"))))) "a.rs"))
+      (chk "dr-path-2r" (equal (de/diagitem-path (car (de/dedup-and-rank-diagnostics
+                                                        (list (de/make-diagitem "t" 'error "" "a.rs" 1 1 "2")
+                                                              (de/make-diagitem "t" 'error "" "b.rs" 1 1 "1"))))) "a.rs"))
+      (chk "fmt-empty" (equal (de/format-repair-context nil 100) ""))
+      (chk "fmt-exact-20" (equal (de/format-repair-context one 5) "[error] a.rs:1:1: x\n"))
+      (chk "fmt-under-16" (equal (de/format-repair-context one 4) ""))
+      (chk "fmt-two-accum" (equal ctx-two "[error] a.rs:1:1: x\n[warning] b.rs:1:1: y\n"))
+      (chk "fmt-has-code" (fx>= (string-find ctx-full "(E1)" 0) 0))
+      (chk "fmt-has-warn" (fx>= (string-find ctx-full "[warning] b.rs:1:1: w\n" 0) 0))
+      (chk "flt-exact" (fx= (length (de/filter-diagnostics-by-file ranked "b.rs")) 1))
+      (chk "flt-miss" (null (de/filter-diagnostics-by-file ranked "none.rs"))))))
+
+;; Test suggest-closest-edit-match exact, substring, fuzzy, snippet, and miss cases.
+(def- test-closest-match () -> bool !io
+  (let* ((src "line one\n  let alpha = 42;\n  return alpha + 1;\nend line\n")
+         (m-exact (de/suggest-closest-edit-match src "let alpha = 42;\nreturn alpha + 1;"))
+         (m-typo (de/suggest-closest-edit-match src "let alpha = 43;"))
+         (m-sub (de/suggest-closest-edit-match src "alpha = 42"))
+         (m-sup (de/suggest-closest-edit-match "alpha = 42" "let alpha = 42;"))
+         (m-asym (de/suggest-closest-edit-match "abcde" "abxyz"))
+         (m-asym2 (de/suggest-closest-edit-match "abxyz" "abcdef"))
+         (m-asym3 (de/suggest-closest-edit-match "abcdef" "abxyz"))
+         (m-sub0 (de/suggest-closest-edit-match "let alpha = 42;" "let alpha"))
+         (m-sup0 (de/suggest-closest-edit-match "let alpha" "let alpha = 42;"))
+         (m-3000 (de/suggest-closest-edit-match "abcdefghij" "abcxxxxxxx"))
+         (m-tie (de/suggest-closest-edit-match "let alpha = 43;\nlet alpha = 43;" "let alpha = 43;"))
+         (m-pick (de/suggest-closest-edit-match "abxxx\nlet alpha = 42;" "let alpha = 42;"))
+         (m-miss (de/suggest-closest-edit-match src "zzzzzzzzzzzzzzzz"))
+         (long-src (rep-n "x" 220 (strbuf-new 224)))
+         (m-long (de/suggest-closest-edit-match long-src (rep-n "x" 220 (strbuf-new 224)))))
+    (and
+      (chk "cm-empty-src" (null (de/suggest-closest-edit-match "" "x")))
+      (chk "cm-empty-old" (null (de/suggest-closest-edit-match "x" "")))
+      (chk "cm-exact-ok" (and (not (null m-exact))
+                              (fx= (de/editmatch-line m-exact) 2)
+                              (fx= (de/editmatch-end-line m-exact) 3)
+                              (fx= (de/editmatch-score-bps m-exact) 10000)
+                              (equal (de/editmatch-snippet m-exact) "let alpha = 42;\nreturn alpha + 1;")))
+      (chk "cm-typo-ok" (and (not (null m-typo))
+                             (fx= (de/editmatch-line m-typo) 2)
+                             (fx= (de/editmatch-score-bps m-typo) 9333)
+                             (equal (de/editmatch-snippet m-typo) "let alpha = 42;")))
+      (chk "cm-sub-ok" (and (not (null m-sub)) (fx= (de/editmatch-score-bps m-sub) 7000)))
+      (chk "cm-sub-idx0" (and (not (null m-sub0)) (fx= (de/editmatch-score-bps m-sub0) 7000)))
+      (chk "cm-sup-idx0" (and (not (null m-sup0)) (fx= (de/editmatch-score-bps m-sup0) 7500)))
+      (chk "cm-sup-ok" (and (not (null m-sup)) (fx= (de/editmatch-score-bps m-sup) 7500)))
+      (chk "cm-asym-ok" (and (not (null m-asym)) (fx= (de/editmatch-score-bps m-asym) 4000)))
+      (chk "cm-asym2-ok" (and (not (null m-asym2)) (fx= (de/editmatch-score-bps m-asym2) 3333)))
+      (chk "cm-asym3-ok" (and (not (null m-asym3)) (fx= (de/editmatch-score-bps m-asym3) 3333)))
+      (chk "cm-exact-3000" (and (not (null m-3000)) (fx= (de/editmatch-score-bps m-3000) 3000)))
+      (chk "cm-tie-first" (and (not (null m-tie)) (fx= (de/editmatch-line m-tie) 1)))
+      (chk "cm-pick-best" (and (not (null m-pick)) (fx= (de/editmatch-line m-pick) 2)))
+      (chk "cm-miss" (null m-miss))
+      (chk "cm-snip-cap" (and (not (null m-long)) (fx= (len (de/editmatch-snippet m-long)) 200))))))
+
+;; Test validate-verify-cmd-p allowlist and injection rejection.
+(def- test-verify-cmd () -> bool !io
+  (and
+    (chk "vc-make-test" (de/validate-verify-cmd-p "make test"))
+    (chk "vc-make-check" (de/validate-verify-cmd-p "  make check  "))
+    (chk "vc-cargo-test" (de/validate-verify-cmd-p "cargo test"))
+    (chk "vc-go-vet" (de/validate-verify-cmd-p "go vet ./..."))
+    (chk "vc-pytest-mod" (de/validate-verify-cmd-p "python3 -m pytest tests/"))
+    (chk "vc-npm-test" (de/validate-verify-cmd-p "npm test"))
+    (chk "vc-npm-run-lint" (de/validate-verify-cmd-p "npm run lint"))
+    (chk "vc-ruff" (de/validate-verify-cmd-p "ruff check src/"))
+    (chk "vc-ruff-dollar" (de/validate-verify-cmd-p "ruff $a"))
+    (chk "vc-ruff-dollar-eof" (de/validate-verify-cmd-p "ruff $"))
+    (chk "vc-ruff-sub-eof" (not (de/validate-verify-cmd-p "ruff $(")))
+    (chk "vc-alien-fmt" (de/validate-verify-cmd-p "alien-fmt --check src/a.aln"))
+    (chk "vc-alien-chk" (de/validate-verify-cmd-p "alien --check-only --file a.aln"))
+    (chk "vc-len-512" (de/validate-verify-cmd-p (cat "ruff " (rep-n "a" 507 (strbuf-new 512)))))
+    (chk "vc-empty" (not (de/validate-verify-cmd-p "")))
+    (chk "vc-too-long" (not (de/validate-verify-cmd-p (rep-n "a" 513 (strbuf-new 520)))))
+    (chk "vc-semi" (not (de/validate-verify-cmd-p "make test; id")))
+    (chk "vc-amp" (not (de/validate-verify-cmd-p "make test && id")))
+    (chk "vc-pipe" (not (de/validate-verify-cmd-p "make test | cat")))
+    (chk "vc-tick" (not (de/validate-verify-cmd-p "make `id`")))
+    (chk "vc-subshell" (not (de/validate-verify-cmd-p "make $(id)")))
+    (chk "vc-redir-out" (not (de/validate-verify-cmd-p "make test > out")))
+    (chk "vc-redir-in" (not (de/validate-verify-cmd-p "make test < in")))
+    (chk "vc-nl" (not (de/validate-verify-cmd-p "make test\nid")))
+    (chk "vc-dotdot" (not (de/validate-verify-cmd-p "pytest ../secret")))
+    (chk "vc-exec-flag" (not (de/validate-verify-cmd-p "ruff --exec sh")))
+    (chk "vc-c-flag" (not (de/validate-verify-cmd-p "python3 -c id")))
+    (chk "vc-rm" (not (de/validate-verify-cmd-p "rm -rf /")))
+    (chk "vc-make-bad" (not (de/validate-verify-cmd-p "make install")))
+    (chk "vc-fmt-inplace" (not (de/validate-verify-cmd-p "alien-fmt -i a.aln")))
+    (chk "vc-alien-no-chk" (not (de/validate-verify-cmd-p "alien --file a.aln")))
+    (chk "vc-npm-bad" (not (de/validate-verify-cmd-p "npm run deploy")))))
+
+;; Run micro-benchmark on 200-line multi-toolchain output + LSP summary + verify check.
+(def- run-bench () -> bool !io
+  (let* ((blob (rep-n "error[E0382]: moved\n  --> src/lib.rs:42:9\n" 100 (strbuf-new 4096)))
+         (t0 (sys-time-ns))
+         (ds (de/parse-diagnostics blob))
+         (sum (de/encode-lsp-diag-summary ds 20))
+         (ctx (de/format-repair-context ds 64))
+         (okv (de/validate-verify-cmd-p "make test"))
+         (t1 (sys-time-ns))
+         (ms (fx/ (fx- t1 t0) 1000000)))
+    (print (cat "[BENCH] pit-diag 100x-diags: " (number-to-string ms) " ms"
+                " count=" (number-to-string (length ds))
+                " sum_len=" (number-to-string (len sum))
+                " ctx_len=" (number-to-string (len ctx)) "\n"))
+    (and (fx= (length ds) 100) (fx> (len sum) 0) (fx<= (len ctx) 256) okv)))
+
+;; Run all pit_diag_test suites and exit 0 only if every assertion passes.
+(def main () -> i64 !io
+  (let ((ok (and (test-parse-diags)
+                 (test-lsp-json)
+                 (test-rank-and-format)
+                 (test-closest-match)
+                 (test-verify-cmd)
+                 (run-bench))))
+    (if ok
+      (progn (print "[PASS] pit-diag-test: ALL PASSED\n") 0)
+      (progn (print-err "[FAIL] pit-diag-test: FAILED\n") 1))))

@@ -1,0 +1,681 @@
+;;; src/alien_harness/v08_ext.aln -- Pure-Alien v0.8.0 integration hub for governance,
+;;; policy/mode/budget enforcement, repo mapping, session DAG, recipes, todos, and trajectories.
+
+(module alien_harness.v08_ext
+  (export
+    V08State V08StatePid
+    v08-start v08-stop
+    v08-get-mode v08-set-mode v08-get-budget v08-set-budget
+    v08-get-perm-rules v08-add-perm-rule v08-get-preset v08-set-preset
+    v08-get-pair v08-set-pair
+    v08-record-read v08-check-fresh
+    v08-record-traj
+    v08-mode-allows-p v08-eval-perm v08-filter-specs-for-mode
+    v08-format-system-prompt v08-extract-at-refs-note v08-match-rules-note
+    v08-handle-slash)
+
+  (import result :as res)
+  (import acr_ref :as aref)
+  (import alien_harness.principles :as pr)
+  (import alien_harness.policy_engine :as pe)
+  (import alien_harness.repo_map :as rmap)
+  (import alien_harness.patch_engine :as pheng)
+  (import alien_harness.loop_guard :as lg)
+  (import alien_harness.workflow_ext :as wfx)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.diag_engine :as diag)
+  (import alien_harness.evidence_gate :as eg)
+
+  ;; Mutable-free snapshot owned exclusively by the V08State green actor.
+  (struct V08State
+    (mode sym)
+    (budget pe/BudgetLimits)
+    (perm-rules (list pe/PermRule))
+    (preset sym)
+    (tree (list wfx/TreeNode))
+    (todos (list wfx/TodoItem))
+    (architect-model str)
+    (editor-model str)
+    (freshness (map str str))
+    (micro-rules (list wfx/MicroRule))
+    (traj (list wfx/TrajectoryStep)))
+
+  ;; Reply protocol emitted by the V08State actor.
+  (data V08Reply
+    (V08SymReply (ref i64) (val sym))
+    (V08BudgetReply (ref i64) (val pe/BudgetLimits))
+    (V08RulesReply (ref i64) (val (list pe/PermRule)))
+    (V08PairReply (ref i64) (arch str) (ed str))
+    (V08StrReply (ref i64) (val str))
+    (V08OkReply (ref i64)))
+
+  ;; Mailbox protocol accepted by the V08State actor.
+  (data V08Msg
+    (V08GetMode (ref i64) (reply (pid V08Reply)))
+    (V08SetMode (m sym) (ref i64) (reply (pid V08Reply)))
+    (V08GetBudget (ref i64) (reply (pid V08Reply)))
+    (V08SetBudget (b pe/BudgetLimits) (ref i64) (reply (pid V08Reply)))
+    (V08GetRules (ref i64) (reply (pid V08Reply)))
+    (V08AddRule (r pe/PermRule) (ref i64) (reply (pid V08Reply)))
+    (V08GetPreset (ref i64) (reply (pid V08Reply)))
+    (V08SetPreset (p sym) (ref i64) (reply (pid V08Reply)))
+    (V08GetPair (ref i64) (reply (pid V08Reply)))
+    (V08SetPair (arch str) (ed str) (ref i64) (reply (pid V08Reply)))
+    (V08RecordRead (path str) (content str) (ref i64) (reply (pid V08Reply)))
+    (V08CheckFresh (path str) (content str) (ref i64) (reply (pid V08Reply)))
+    (V08TreeOp (op str) (a str) (b str) (c str) (ref i64) (reply (pid V08Reply)))
+    (V08TodoOp (op str) (id str) (st sym) (txt str) (ref i64) (reply (pid V08Reply)))
+    (V08AddTraj (step wfx/TrajectoryStep) (ref i64) (reply (pid V08Reply)))
+    (V08FormatTraj (ref i64) (reply (pid V08Reply)))
+    (V08Stop (ref i64) (reply (pid V08Reply))))
+
+  ;; Typed PID alias for the v0.8.0 session state actor.
+  (type V08StatePid (pid V08Msg))
+
+  ;; Allocate a process-local monotonic correlation ref falling back to sys-time-ns.
+  (def- fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Default initial V08State (act mode preserves full backward compatibility, budget disabled).
+  (def- init-state () -> V08State
+    (make-v08state 'act (pe/make-budgetlimits 0 0 0) nil 'on-request
+      nil nil "" "" (pheng/freshness-empty) nil nil))
+
+  ;; Rebuild V08State replacing one field helper: mode.
+  (def- with-mode ((s V08State) (m sym)) -> V08State
+    (make-v08state m (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+      (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+      (v08state-editor-model s) (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing budget limits.
+  (def- with-budget ((s V08State) (b pe/BudgetLimits)) -> V08State
+    (make-v08state (v08state-mode s) b (v08state-perm-rules s) (v08state-preset s)
+      (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+      (v08state-editor-model s) (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing permission rules list.
+  (def- with-rules ((s V08State) (rs (list pe/PermRule))) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) rs (v08state-preset s)
+      (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+      (v08state-editor-model s) (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing approval preset.
+  (def- with-preset ((s V08State) (p sym)) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) p
+      (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+      (v08state-editor-model s) (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing architect/editor model pair.
+  (def- with-pair ((s V08State) (arch str) (ed str)) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+      (v08state-tree s) (v08state-todos s) arch ed (v08state-freshness s)
+      (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing freshness fingerprint map.
+  (def- with-fresh ((s V08State) (fm (map str str))) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+      (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+      (v08state-editor-model s) fm (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing session tree DAG nodes.
+  (def- with-tree ((s V08State) (tr (list wfx/TreeNode))) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+      tr (v08state-todos s) (v08state-architect-model s) (v08state-editor-model s)
+      (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State replacing todo board items.
+  (def- with-todos ((s V08State) (ts (list wfx/TodoItem))) -> V08State
+    (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+      (v08state-tree s) ts (v08state-architect-model s) (v08state-editor-model s)
+      (v08state-freshness s) (v08state-micro-rules s) (v08state-traj s)))
+
+  ;; Rebuild V08State appending a trajectory step (bounded to newest 256 steps).
+  (def- push-traj ((s V08State) (step wfx/TrajectoryStep)) -> V08State
+    (let* ((xs (append (v08state-traj s) (list step)))
+           (trimmed (if (fx> (len xs) 256) (cdr xs) xs)))
+      (make-v08state (v08state-mode s) (v08state-budget s) (v08state-perm-rules s) (v08state-preset s)
+        (v08state-tree s) (v08state-todos s) (v08state-architect-model s)
+        (v08state-editor-model s) (v08state-freshness s) (v08state-micro-rules s) trimmed)))
+
+  ;; Format a list of TreeNodes along a root-to-leaf path.
+  (def- fmt-tree-path ((ns (list wfx/TreeNode)) (first bool) (sb !strbuf)) -> str
+    (if (null ns)
+      (strbuf-to-str sb)
+      (let* ((nd (car ns))
+             (seg (cat (if first "" " -> ") (wfx/treenode-id nd) ":" (wfx/treenode-label nd))))
+        (fmt-tree-path (cdr ns) nil (strbuf-push-str! sb seg)))))
+
+  ;; Handle session tree DAG subcommand inside the actor loop.
+  (def- handle-tree-op ((s V08State) (op str) (a str) (b str) (c str)) -> (pair V08State str)
+    (cond
+      ((equal op "add")
+       (let ((pid (if (or (equal b "-") (equal b "root") (equal b "none")) "" b)))
+         (match (wfx/tree-add-node (v08state-tree s) (wfx/make-treenode a pid c "note"))
+           ((res/Err e) (cons s (cat "tree error: " e)))
+           ((res/Ok next) (cons (with-tree s next) (cat "Added tree node '" a "' (parent=" (if (fx= (len pid) 0) "root" pid) ")"))))))
+      ((equal op "path")
+       (match (wfx/tree-path-to-root (v08state-tree s) a)
+         ((res/Err e) (cons s (cat "tree error: " e)))
+         ((res/Ok ns) (cons s (cat "Tree path: " (fmt-tree-path ns t (strbuf-new 128)))))))
+      (t (cons s (wfx/tree-format-summary (v08state-tree s) "")))))
+
+  ;; Handle todo checklist subcommand inside the actor loop.
+  (def- handle-todo-op ((s V08State) (op str) (id str) (st sym) (txt str)) -> (pair V08State str)
+    (if (or (equal op "add") (equal op "set"))
+      (match (wfx/todo-upsert (v08state-todos s) (wfx/make-todoitem id txt st))
+        ((res/Err e) (cons s (cat "todo error: " e)))
+        ((res/Ok next) (cons (with-todos s next) (wfx/todo-format-board next))))
+      (cons s (wfx/todo-format-board (v08state-todos s)))))
+
+  ;; Format TrajectoryScore summary for /trajectory.
+  (def- format-traj-score ((steps (list wfx/TrajectoryStep))) -> str
+    (let ((sc (wfx/score-trajectory steps t)))
+      (cat "Trajectory score:\n"
+           "- steps: " (str (wfx/trajectoryscore-steps sc)) "\n"
+           "- ok_steps: " (str (wfx/trajectoryscore-ok-steps sc)) "\n"
+           "- err_steps: " (str (wfx/trajectoryscore-err-steps sc)) "\n"
+           "- total_in_tokens: " (str (wfx/trajectoryscore-total-in sc)) "\n"
+           "- total_out_tokens: " (str (wfx/trajectoryscore-total-out sc)) "\n"
+           "- total_cache_hit: " (str (wfx/trajectoryscore-total-cache-hit sc)) "\n"
+           "- completion_bps: " (str (wfx/trajectoryscore-completion-bps sc)) "\n"
+           "- error_bps: " (str (wfx/trajectoryscore-error-bps sc)) "\n"
+           "- cache_hit_bps: " (str (wfx/trajectoryscore-cache-hit-bps sc)) "\n"
+           "- efficiency_bps: " (str (wfx/trajectoryscore-efficiency-bps sc)))))
+
+  ;; Tail-recursive message loop serving the V08State actor.
+  (def- actor-loop ((s V08State)) -> sym !actors
+    (recv-match
+      ((V08GetMode r reply) (send reply (V08SymReply r (v08state-mode s))) (actor-loop s))
+      ((V08SetMode m r reply) (send reply (V08SymReply r m)) (actor-loop (with-mode s m)))
+      ((V08GetBudget r reply) (send reply (V08BudgetReply r (v08state-budget s))) (actor-loop s))
+      ((V08SetBudget b r reply) (send reply (V08BudgetReply r b)) (actor-loop (with-budget s b)))
+      ((V08GetRules r reply) (send reply (V08RulesReply r (v08state-perm-rules s))) (actor-loop s))
+      ((V08AddRule rl r reply)
+       (send reply (V08OkReply r))
+       (actor-loop (with-rules s (cons rl (v08state-perm-rules s)))))
+      ((V08GetPreset r reply) (send reply (V08SymReply r (v08state-preset s))) (actor-loop s))
+      ((V08SetPreset p r reply) (send reply (V08SymReply r p)) (actor-loop (with-preset s p)))
+      ((V08GetPair r reply)
+       (send reply (V08PairReply r (v08state-architect-model s) (v08state-editor-model s)))
+       (actor-loop s))
+      ((V08SetPair a e r reply)
+       (send reply (V08PairReply r a e))
+       (actor-loop (with-pair s a e)))
+      ((V08RecordRead p content r reply)
+       (send reply (V08OkReply r))
+       (actor-loop (with-fresh s (pheng/record-file-read (v08state-freshness s) p content))))
+      ((V08CheckFresh p content r reply)
+       (let ((st (pheng/check-file-freshness (v08state-freshness s) p content)))
+         (send reply (V08SymReply r st))
+         (actor-loop s)))
+      ((V08TreeOp op a b c r reply)
+       (let ((pr (handle-tree-op s op a b c)))
+         (send reply (V08StrReply r (cdr pr)))
+         (actor-loop (car pr))))
+      ((V08TodoOp op id st txt r reply)
+       (let ((pr (handle-todo-op s op id st txt)))
+         (send reply (V08StrReply r (cdr pr)))
+         (actor-loop (car pr))))
+      ((V08AddTraj step r reply)
+       (send reply (V08OkReply r))
+       (actor-loop (push-traj s step)))
+      ((V08FormatTraj r reply)
+       (send reply (V08StrReply r (format-traj-score (v08state-traj s))))
+       (actor-loop s))
+      ((V08Stop r reply)
+       (send reply (V08OkReply r))
+       'stopped)))
+
+  ;; Spawn a fresh V08State green actor initialized to act mode and uncapped budget.
+  (def v08-start () -> V08StatePid (!io !actors)
+    (spawn (lambda () (actor-loop (init-state))) nil))
+
+  ;; Gracefully stop the V08State green actor.
+  (def v08-stop ((p (? V08StatePid))) -> bool (!io !actors)
+    (if (null p)
+      t
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08Stop ref me))
+        (recv-match
+          ((V08OkReply r) :when (fx= r ref) t)
+          ((:after 1000) nil)))))
+
+  ;; Read active operational mode ('plan | 'act | 'architect | 'review; defaults to 'act if nil).
+  (def v08-get-mode ((p (? V08StatePid))) -> sym (!io !actors)
+    (if (null p)
+      'act
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08GetMode ref me))
+        (recv-match
+          ((V08SymReply r v) :when (fx= r ref) v)
+          ((:after 1000) 'plan)))))
+
+  ;; Set active operational mode atomically.
+  (def v08-set-mode ((p (? V08StatePid)) (mode sym)) -> sym (!io !actors)
+    (if (null p)
+      mode
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08SetMode mode ref me))
+        (recv-match
+          ((V08SymReply r v) :when (fx= r ref) v)
+          ((:after 1000) mode)))))
+
+  ;; Read active hard execution BudgetLimits (disabled 0/0/0 if nil).
+  (def v08-get-budget ((p (? V08StatePid))) -> pe/BudgetLimits (!io !actors)
+    (if (null p)
+      (pe/make-budgetlimits 0 0 0)
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08GetBudget ref me))
+        (recv-match
+          ((V08BudgetReply r v) :when (fx= r ref) v)
+          ((:after 1000) (pe/make-budgetlimits 0 0 0))))))
+
+  ;; Update active hard execution BudgetLimits.
+  (def v08-set-budget ((p (? V08StatePid)) (b pe/BudgetLimits)) -> pe/BudgetLimits (!io !actors)
+    (if (null p)
+      b
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08SetBudget b ref me))
+        (recv-match
+          ((V08BudgetReply r v) :when (fx= r ref) v)
+          ((:after 1000) b)))))
+
+  ;; Read configured glob permission rules.
+  (def v08-get-perm-rules ((p (? V08StatePid))) -> (list pe/PermRule) (!io !actors)
+    (if (null p)
+      nil
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08GetRules ref me))
+        (recv-match
+          ((V08RulesReply r v) :when (fx= r ref) v)
+          ((:after 1000) nil)))))
+
+  ;; Append a parsed glob permission rule.
+  (def v08-add-perm-rule ((p (? V08StatePid)) (rl pe/PermRule)) -> bool (!io !actors)
+    (if (null p)
+      nil
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08AddRule rl ref me))
+        (recv-match
+          ((V08OkReply r) :when (fx= r ref) t)
+          ((:after 1000) nil)))))
+
+  ;; Read configured approval preset symbol.
+  (def v08-get-preset ((p (? V08StatePid))) -> sym (!io !actors)
+    (if (null p)
+      'on-request
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08GetPreset ref me))
+        (recv-match
+          ((V08SymReply r v) :when (fx= r ref) v)
+          ((:after 1000) 'untrusted)))))
+
+  ;; Set active approval preset symbol.
+  (def v08-set-preset ((p (? V08StatePid)) (preset sym)) -> sym (!io !actors)
+    (if (null p)
+      preset
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08SetPreset preset ref me))
+        (recv-match
+          ((V08SymReply r v) :when (fx= r ref) v)
+          ((:after 1000) preset)))))
+
+  ;; Read configured (architect . editor) model overrides.
+  (def v08-get-pair ((p (? V08StatePid))) -> (pair str str) (!io !actors)
+    (if (null p)
+      (cons "" "")
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08GetPair ref me))
+        (recv-match
+          ((V08PairReply r a e) :when (fx= r ref) (cons a e))
+          ((:after 1000) (cons "" ""))))))
+
+  ;; Update configured (architect . editor) model overrides.
+  (def v08-set-pair ((p (? V08StatePid)) (arch str) (ed str)) -> (pair str str) (!io !actors)
+    (if (null p)
+      (cons arch ed)
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08SetPair arch ed ref me))
+        (recv-match
+          ((V08PairReply r a e) :when (fx= r ref) (cons a e))
+          ((:after 1000) (cons arch ed))))))
+
+  ;; Record FNV-64 fingerprint of a freshly read or written workspace file.
+  (def v08-record-read ((p (? V08StatePid)) (path str) (content str)) -> bool (!io !actors)
+    (if (null p)
+      t
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08RecordRead path content ref me))
+        (recv-match
+          ((V08OkReply r) :when (fx= r ref) t)
+          ((:after 1000) nil)))))
+
+  ;; Check file freshness ('ok, 'stale, or 'unread) against last recorded read hash.
+  (def v08-check-fresh ((p (? V08StatePid)) (path str) (content str)) -> sym (!io !actors)
+    (if (null p)
+      'unread
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08CheckFresh path content ref me))
+        (recv-match
+          ((V08SymReply r v) :when (fx= r ref) v)
+          ((:after 1000) 'stale)))))
+
+  ;; Record one trajectory step for offline efficiency scoring.
+  (def v08-record-traj ((p (? V08StatePid)) (step wfx/TrajectoryStep)) -> bool (!io !actors)
+    (if (null p)
+      t
+      (let (((me (pid V08Reply)) (self))
+            (ref (fresh-ref)))
+        (send p (V08AddTraj step ref me))
+        (recv-match
+          ((V08OkReply r) :when (fx= r ref) t)
+          ((:after 1000) nil)))))
+
+  ;; True when operational mode allows calling tool name.
+  (def v08-mode-allows-p ((mode sym) (tool-name str)) -> bool
+    (pe/mode-allows-tool-p mode tool-name))
+
+  ;; Evaluate configured glob rules (returns 'allow when no custom rules exist).
+  (def v08-eval-perm ((rules (list pe/PermRule)) (tool-name str) (args str)) -> sym
+    (if (null rules) 'allow (pe/eval-tool-permission rules tool-name args)))
+
+  ;; True when name appears in xs.
+  (def- str-in-p ((xs (list str)) (nm str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) nm) t) (t (str-in-p (cdr xs) nm))))
+
+  ;; Collect ToolSpec names into a string list.
+  (def- spec-names ((specs (list tools/ToolSpec)) (acc (list str))) -> (list str)
+    (if (null specs) (reverse acc) (spec-names (cdr specs) (cons (tools/toolspec-name (car specs)) acc))))
+
+  ;; Filter ToolSpecs retaining only names present in allowed list (preserves original order).
+  (def- keep-specs ((specs (list tools/ToolSpec)) (allowed (list str)) (acc (list tools/ToolSpec))) -> (list tools/ToolSpec)
+    (if (null specs)
+      (reverse acc)
+      (let ((sp (car specs)))
+        (if (str-in-p allowed (tools/toolspec-name sp))
+          (keep-specs (cdr specs) allowed (cons sp acc))
+          (keep-specs (cdr specs) allowed acc)))))
+
+  ;; Filter tool specs for the active operational mode (fast no-op in 'act mode).
+  (def v08-filter-specs-for-mode ((mode sym) (specs (list tools/ToolSpec))) -> (list tools/ToolSpec)
+    (if (eq mode 'act)
+      specs
+      (let ((allowed (lg/filter-tool-names-by-mode (str mode) (spec-names specs nil) nil 0)))
+        (keep-specs specs allowed nil))))
+
+  ;; Prepend high-density Core Principles v1.0 block before dynamic context (cache-prefix-stable).
+  (def v08-format-system-prompt ((rest-sys str)) -> str
+    (let ((pb (eg/compact-principles-block)))
+      (if (fx= (len rest-sys) 0) pb (cat pb "\n\n" rest-sys))))
+
+  ;; Return compact hint of safe @file/@dir refs found in prompt text, or "" when none.
+  (def v08-extract-at-refs-note ((prompt str)) -> str
+    (let ((refs (wfx/extract-at-refs prompt 5)))
+      (if (null refs) "" (cat "refs=" (string-join refs ",")))))
+
+  ;; Format matched micro-rule names/bodies for active workspace paths.
+  (def v08-match-rules-note ((rules (list wfx/MicroRule)) (paths (list str))) -> str
+    (let ((hit (wfx/match-micro-rules rules paths 2048)))
+      (if (null hit) "" (wfx/microrule-body (car hit)))))
+
+  ;; Parse strict non-negative integer from string, returning -1 on error.
+  (def- parse-nn ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx= n 0) -1)
+      ((fx>= i n) acc)
+      ((let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57) (fx<= acc 1000000000)))
+       (parse-nn s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      (t -1)))
+
+  ;; Update BudgetLimits from one key=value token (turns=, tokens=, usd=).
+  (def- apply-budget-tok ((b pe/BudgetLimits) (tok str)) -> pe/BudgetLimits
+    (let ((eqp (string-find tok "=" 0)))
+      (if (fx<= eqp 0)
+        b
+        (let* ((k (string-downcase (sub tok 0 eqp)))
+               (vs (sub tok (fx+ eqp 1) (len tok)))
+               (v (parse-nn vs 0 (len vs) 0)))
+          (cond
+            ((fx< v 0) b)
+            ((equal k "turns") (pe/make-budgetlimits v (pe/budgetlimits-max-tokens b) (pe/budgetlimits-max-micro-usd b)))
+            ((equal k "tokens") (pe/make-budgetlimits (pe/budgetlimits-max-turns b) v (pe/budgetlimits-max-micro-usd b)))
+            ((equal k "usd") (pe/make-budgetlimits (pe/budgetlimits-max-turns b) (pe/budgetlimits-max-tokens b) v))
+            (t b))))))
+
+  ;; Fold budget key=value arguments over BudgetLimits.
+  (def- fold-budget-toks ((b pe/BudgetLimits) (toks (list str))) -> pe/BudgetLimits
+    (if (null toks) b (fold-budget-toks (apply-budget-tok b (car toks)) (cdr toks))))
+
+  ;; Format BudgetLimits and active usage verdict as a concise report.
+  (def- format-budget-report ((b pe/BudgetLimits) (cl llm/CostLedger)) -> str
+    (let* ((toks (fx+ (fx+ (llm/costledger-in-tokens cl) (llm/costledger-out-tokens cl))
+                      (fx+ (llm/costledger-cache-read cl) (llm/costledger-cache-write cl))))
+           (u (pe/make-budgetusage (llm/costledger-turns cl) toks (llm/costledger-total-cost-micro-usd cl)))
+           (det (pe/budget-ceiling-detail b u)))
+      (cat "Budget limits: turns=" (str (pe/budgetlimits-max-turns b))
+           " tokens=" (str (pe/budgetlimits-max-tokens b))
+           " usd_micro=" (str (pe/budgetlimits-max-micro-usd b))
+           " | status=" (str (at det 0))
+           " dim=" (at det 1))))
+
+  ;; Format ComplianceReport from audit-reflective-compliance.
+  (def- format-audit-report ((draft str)) -> str
+    (let ((cr (pr/audit-reflective-compliance draft)))
+      (cat "Principles audit: score=" (str (pr/compliancereport-score cr))
+           "/100 needs_owner=" (if (pr/compliancereport-needs-owner cr) "true" "false")
+           " missing=[" (string-join (pr/compliancereport-missing cr) ",") "]"
+           " irreversible=[" (string-join (pr/compliancereport-irreversible cr) ",") "]")))
+
+  ;; Parse todo status symbol cleanly.
+  (def- parse-todo-st ((s str)) -> sym
+    (let ((k (string-downcase s)))
+      (cond
+        ((equal k "done") 'done)
+        ((or (equal k "in_progress") (equal k "active")) 'in_progress)
+        ((equal k "blocked") 'blocked)
+        (t 'pending))))
+
+  ;; List element helper with fallback.
+  (def- nth-or ((xs (list str)) (idx i64) (def str)) -> str
+    (cond ((null xs) def) ((fx<= idx 0) (car xs)) (t (nth-or (cdr xs) (fx- idx 1) def))))
+
+  ;; Drop first k elements from a string list.
+  (def- drop-n ((xs (list str)) (k i64)) -> (list str)
+    (if (or (null xs) (fx<= k 0)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Send a V08TreeOp request and wait for the formatted reply.
+  (def- send-tree-op ((p V08StatePid) (op str) (a str) (b str) (c str)) -> str (!io !actors)
+    (let (((me (pid V08Reply)) (self))
+          (ref (fresh-ref)))
+      (send p (V08TreeOp op a b c ref me))
+      (recv-match
+        ((V08StrReply r v) :when (fx= r ref) v)
+        ((:after 1000) "tree error: timeout"))))
+
+  ;; Send a V08TodoOp request and wait for the formatted reply.
+  (def- send-todo-op ((p V08StatePid) (op str) (id str) (st sym) (txt str)) -> str (!io !actors)
+    (let (((me (pid V08Reply)) (self))
+          (ref (fresh-ref)))
+      (send p (V08TodoOp op id st txt ref me))
+      (recv-match
+        ((V08StrReply r v) :when (fx= r ref) v)
+        ((:after 1000) "todo error: timeout"))))
+
+  ;; True when checkpoint name is safe single segment (no '/', '\\', '..', NUL, or empty).
+  (def- safe-ckpt-name-p ((name str)) -> bool
+    (let ((n (len name)))
+      (and (fx> n 0) (fx<= n 64)
+           (fx< (string-find name "/" 0) 0)
+           (fx< (string-find name "\\" 0) 0)
+           (fx< (string-find name ".." 0) 0)
+           (not (equal name ".")))))
+
+  ;; Handle /checkpoint save|list|restore <name> strictly inside .alien-harness/checkpoints/.
+  (def- handle-checkpoint-slash ((pol tools/ToolPolicy) (op str) (name str))
+      -> str (!io !fs !fs-ro !exec !try)
+    (cond
+      ((equal op "list")
+       (let ((tr (tools/tool-find (tools/toolpolicy-workspace pol) "*" ".alien-harness/checkpoints" 50 4096)))
+         (tools/toolresult-output tr)))
+      ((not (safe-ckpt-name-p name))
+       "checkpoint error: invalid name (must be single safe segment, no / \\ ..)")
+      ((equal op "save")
+       (let* ((rel (cat ".alien-harness/checkpoints/" name ".txt"))
+              (tr (tools/tool-write (tools/toolpolicy-workspace pol) rel (cat "checkpoint:" name "\n"))))
+         (if (tools/toolresult-ok tr) (cat "saved checkpoint '" name "'") (tools/toolresult-output tr))))
+      ((equal op "restore")
+       (let ((rel (cat ".alien-harness/checkpoints/" name ".txt")))
+         (match (tools/read-raw-file-bounded pol rel 4096)
+           ((res/Err e) (cat "checkpoint error: " e))
+           ((res/Ok body) (cat "restored checkpoint '" name "': " body)))))
+      (t "checkpoint error: usage: /checkpoint save|list|restore <name>")))
+
+  ;; Handle /verify [cmd] and /verify lsp <json> using diag_engine allowlist & repair formatter.
+  (def- handle-verify-slash ((pol tools/ToolPolicy) (args (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((and (not (null args)) (equal (car args) "lsp"))
+       (let* ((raw (string-join (cdr args) " "))
+              (ds (diag/dedup-and-rank-diagnostics (diag/parse-lsp-publish-diagnostics raw))))
+         (diag/encode-lsp-diag-summary ds 20)))
+      (t
+       (let ((cmd (if (null args) "make check" (string-join args " "))))
+         (cond
+           ((not (diag/validate-verify-cmd-p cmd))
+            (cat "verify denied: command rejected by allowlist: " cmd))
+           ((not (equal (tools/toolpolicy-bash-mode pol) "allow"))
+            "verify denied: bash policy is not allow (pass --allow-bash to run verify)")
+           (t
+            (let* ((tr (tools/tool-bash (tools/toolpolicy-workspace pol) cmd 60 65536))
+                   (out (tools/toolresult-output tr))
+                   (ds (diag/dedup-and-rank-diagnostics (diag/parse-diagnostics out)))
+                   (ctx (diag/format-repair-context ds 400)))
+              (if (fx> (len ctx) 0) ctx (cat "verify ok (" cmd ")\n" out)))))))))
+
+  ;; Split "claim | evidence" string for /principles verify.
+  (def- handle-principles-verify ((raw str)) -> str
+    (let* ((bar (string-find raw "|" 0))
+           (claim (if (fx< bar 0) raw (sub raw 0 bar)))
+           (ev (if (fx< bar 0) "" (sub raw (fx+ bar 1) (len raw))))
+           (aud (eg/audit-claims-against-evidence claim ev))
+           (drift (eg/detect-principles-drift-p (pr/PRINCIPLES-VERSION) (pr/principles-canonical-hash)
+                    (pr/PRINCIPLES-VERSION) (pr/principles-canonical-hash))))
+      (cat "Evidence audit: verified=" (str (eg/evidenceaudit-verified aud))
+           " inferred=" (str (eg/evidenceaudit-inferred aud))
+           " ungrounded=" (str (eg/evidenceaudit-ungrounded aud))
+           " score_bps=" (str (eg/evidenceaudit-score-bps aud))
+           " drift=" (if drift "true" "false"))))
+
+  ;; Dispatch /principles, /mode, /budget, /map, /fuzzy, /verify, /checkpoint, /tree, /recipe, /todo, /pair, /trajectory.
+  ;; Returns nil when cmd is not a v0.8.0 slash command.
+  (def v08-handle-slash ((p (? V08StatePid)) (cmd str) (toks (list str))
+                         (pol tools/ToolPolicy) (provider str) (model str)
+                         (cl llm/CostLedger)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((equal cmd "/principles")
+       (let ((subcmd (nth-or toks 1 "")))
+         (cond
+           ((equal subcmd "audit") (format-audit-report (string-join (drop-n toks 2) " ")))
+           ((equal subcmd "resource") (eg/format-principles-resource-json))
+           ((equal subcmd "verify") (handle-principles-verify (string-join (drop-n toks 2) " ")))
+           (t (pr/format-principles-mcp-payload)))))
+      ((equal cmd "/mode")
+       (let ((arg (nth-or toks 1 "")))
+         (if (fx= (len arg) 0)
+           (cat "mode=" (str (v08-get-mode p)))
+           (let ((m (pe/normalize-op-mode arg)))
+             (cat "mode=" (str (v08-set-mode p m)))))))
+      ((equal cmd "/budget")
+       (let* ((args (drop-n toks 1))
+              (cur (v08-get-budget p))
+              (nxt (if (null args) cur (v08-set-budget p (fold-budget-toks cur args)))))
+         (format-budget-report nxt cl)))
+      ((equal cmd "/map")
+       (let* ((ms (nth-or toks 1 "2000"))
+              (mt (parse-nn ms 0 (len ms) 0))
+              (lim (if (fx<= mt 0) 2000 mt))
+              (tr (tools/tool-repo-map pol lim)))
+         (tools/toolresult-output tr)))
+      ((equal cmd "/graph")
+       (let ((subcmd (nth-or toks 1 "audit")))
+         (cond
+           ((equal subcmd "audit")
+            (tools/toolresult-output (tools/tool-codegraph pol "audit" "" 2 4096)))
+           ((equal subcmd "explore")
+            (let* ((tgt (nth-or toks 2 ""))
+                   (hs (nth-or toks 3 "2"))
+                   (hv (parse-nn hs 0 (len hs) 0)))
+              (tools/toolresult-output (tools/tool-codegraph pol "explore" tgt (if (fx<= hv 0) 2 hv) 4096))))
+           ((equal subcmd "blast")
+            (let* ((tgt (nth-or toks 2 ""))
+                   (hs (nth-or toks 3 "3"))
+                   (hv (parse-nn hs 0 (len hs) 0)))
+              (tools/toolresult-output (tools/tool-codegraph pol "blast" tgt (if (fx<= hv 0) 3 hv) 4096))))
+           ((equal subcmd "context")
+            (let ((q (string-join (drop-n toks 2) " ")))
+              (tools/toolresult-output (tools/tool-codegraph pol "context" q 2 4096))))
+           (t
+            (tools/toolresult-output (tools/tool-codegraph pol subcmd "" 2 4096))))))
+      ((equal cmd "/fuzzy")
+       (let ((q (string-join (drop-n toks 1) " ")))
+         (tools/toolresult-output (tools/tool-fuzzy-find pol q 20))))
+      ((equal cmd "/verify")
+       (handle-verify-slash pol (drop-n toks 1)))
+      ((equal cmd "/checkpoint")
+       (handle-checkpoint-slash pol (nth-or toks 1 "list") (nth-or toks 2 "")))
+      ((equal cmd "/tree")
+       (if (null p)
+         "tree unavailable"
+         (let ((op (nth-or toks 1 "list")))
+           (send-tree-op p (if (equal op "navigate") "path" op) (nth-or toks 2 "")
+             (nth-or toks 3 "") (string-join (drop-n toks 4) " ")))))
+      ((equal cmd "/recipe")
+       (let* ((subcmd (nth-or toks 1 ""))
+              (raw (string-join (drop-n toks (if (equal subcmd "run") 2 1)) " ")))
+         (match (wfx/parse-recipe-spec raw)
+           ((res/Err e) (cat "recipe error: " e))
+           ((res/Ok rs)
+            (if (equal subcmd "run")
+              (wfx/expand-recipe-vars (wfx/recipespec-prompt rs) nil)
+              (cat "recipe=" (wfx/recipespec-name rs)
+                   " vars=[" (string-join (wfx/recipespec-vars rs) ",") "]"))))))
+      ((equal cmd "/todo")
+       (if (null p)
+         "todo unavailable"
+         (let ((op (nth-or toks 1 "list"))
+               (tid (nth-or toks 2 ""))
+               (st (parse-todo-st (nth-or toks 3 "pending")))
+               (txt (string-join (drop-n toks 4) " ")))
+           (send-todo-op p op tid st txt))))
+      ((equal cmd "/pair")
+       (let* ((a0 (nth-or toks 1 ""))
+              (e0 (nth-or toks 2 ""))
+              (pr-cur (if (and (fx> (len a0) 0) (fx> (len e0) 0))
+                        (v08-set-pair p a0 e0)
+                        (v08-get-pair p)))
+              (res-p (wfx/resolve-role-model-pair (cat provider "/" model) (car pr-cur) (cdr pr-cur))))
+         (cat "pair architect=" (car res-p) " editor=" (cdr res-p))))
+      ((equal cmd "/trajectory")
+       (if (null p)
+         (format-traj-score nil)
+         (let (((me (pid V08Reply)) (self))
+               (ref (fresh-ref)))
+           (send p (V08FormatTraj ref me))
+           (recv-match
+             ((V08StrReply r v) :when (fx= r ref) v)
+             ((:after 1000) "trajectory error: timeout")))))
+      (t nil))))

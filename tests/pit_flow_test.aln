@@ -1,0 +1,569 @@
+;;; tests/pit_flow_test.aln -- Unit, boundary, cycle-guard, and micro-benchmark tests
+;;; for src/alien_harness/loop_guard.aln and src/alien_harness/workflow_ext.aln.
+
+(import result :as res)
+(import alien_harness.loop_guard :as lg)
+(import alien_harness.workflow_ext :as wf)
+
+;; Assert condition ok and log failing test name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    t
+    (progn
+      (print-err (cat "[FAIL] " name))
+      nil)))
+
+;; Assert two strings are equal.
+(def- chk-str ((name str) (got str) (exp str)) -> bool !io
+  (if (equal got exp)
+    t
+    (progn
+      (print-err (cat "[FAIL] " name " got=" got " exp=" exp))
+      nil)))
+
+;; Assert two integers are equal.
+(def- chk-i64 ((name str) (got i64) (exp i64)) -> bool !io
+  (if (fx= got exp)
+    t
+    (progn
+      (print-err (cat "[FAIL] " name " got=" (str got) " exp=" (str exp)))
+      nil)))
+
+;; Assert two symbols are equal.
+(def- chk-sym ((name str) (got sym) (exp sym)) -> bool !io
+  (if (equal got exp)
+    t
+    (progn
+      (print-err (cat "[FAIL] " name " got=" (str got) " exp=" (str exp)))
+      nil)))
+
+;; Assert string lists match element-for-element.
+(def- str-list-eq-p ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((equal (car a) (car b)) (str-list-eq-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; Assert two string lists match element-for-element.
+(def- chk-slist ((name str) (got (list str)) (exp (list str))) -> bool !io
+  (if (str-list-eq-p got exp)
+    t
+    (progn
+      (print-err (cat "[FAIL] " name " got=[" (string-join got ",") "] exp=[" (string-join exp ",") "]"))
+      nil)))
+
+;; Repeat pattern string count times using !strbuf for huge-output and stress tests.
+(def- repeat-str-loop ((pat str) (rem i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str sb)
+    (repeat-str-loop pat (fx- rem 1) (strbuf-push-str! sb pat))))
+
+;; Build a string repeating pat count times.
+(def- repeat-str ((pat str) (count i64)) -> str
+  (repeat-str-loop pat count (strbuf-new (fx* (len pat) count))))
+
+;; Build a single-byte string for UTF-8 boundary testing.
+(def- one-byte ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Build a deep linear TreeNode chain of depth n rooted at "n0".
+(def- build-deep-tree-loop ((i i64) (n i64) (acc (list wf/TreeNode))) -> (list wf/TreeNode)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((id (cat "n" (str i)))
+           (pid (if (fx= i 0) "" (cat "n" (str (fx- i 1)))))
+           (nd (wf/make-treenode id pid (cat "step " (str i)) (if (fx= (fxmod i 2) 0) "user" "assistant"))))
+      (build-deep-tree-loop (fx+ i 1) n (cons nd acc)))))
+
+;; Verify loop_guard doom-loop, consecutive-fail, oscillation, and default-limit boundaries.
+(def- test-loop-guard-breaker () -> bool !io
+  (let* ((s0 (lg/make-loop-guard 3 3 8))
+         (sd (lg/make-loop-guard 0 0 0))
+         (sn (lg/make-loop-guard -5 -4 -2))
+         (s-raw0 (lg/make-loopguardstate nil 0 0 0))
+         (s-mr2 (lg/make-loop-guard 2 2 4))
+         (oa (lg/make-callobs "read" "h1" t ""))
+         (oa2 (lg/make-callobs "read" "h2" t ""))
+         (ob (lg/make-callobs "grep" "h2" t ""))
+         (oc (lg/make-callobs "find" "h3" t ""))
+         (of1 (lg/make-callobs "bash" "f1" nil "exit=1"))
+         (of2 (lg/make-callobs "edit" "f2" nil "mismatch"))
+         (of3 (lg/make-callobs "write" "f3" nil "perm"))
+         (r1 (lg/record-and-check-loop s0 oa))
+         (r2 (lg/record-and-check-loop (car r1) oa))
+         (r3 (lg/record-and-check-loop (car r2) oa))
+         ;; Raw zero-limit state must default mr=3, mf=3, win=16 inside record-and-check-loop.
+         (z1 (lg/record-and-check-loop s-raw0 oa))
+         (z2 (lg/record-and-check-loop (car z1) oa))
+         (z3 (lg/record-and-check-loop (car z2) oa))
+         (zf1 (lg/record-and-check-loop s-raw0 of1))
+         (zf2 (lg/record-and-check-loop (car zf1) of2))
+         (zf3 (lg/record-and-check-loop (car zf2) of3))
+         ;; max-repeat=2 breaks on 2nd call without warn-repeat.
+         (m1 (lg/record-and-check-loop s-mr2 oa))
+         (m2 (lg/record-and-check-loop (car m1) oa))
+         ;; Same tool with different args-hash or different tool with same args-hash is distinct.
+         (d1 (lg/record-and-check-loop s0 oa))
+         (d2 (lg/record-and-check-loop (car d1) oa2))
+         (d3 (lg/record-and-check-loop (car d2) ob))
+         ;; Oscillation A-B-A-B with max-repeat 3 must trigger 'break-oscillate on 4th call.
+         (o1 (lg/record-and-check-loop s0 oa))
+         (o2 (lg/record-and-check-loop (car o1) ob))
+         (o3 (lg/record-and-check-loop (car o2) oa))
+         (o4 (lg/record-and-check-loop (car o3) ob))
+         ;; Same tool+args repeated A-A-A-A is repeat, not oscillation.
+         (x1 (lg/record-and-check-loop (lg/make-loop-guard 10 10 8) oa))
+         (x2 (lg/record-and-check-loop (car x1) oa))
+         (x3 (lg/record-and-check-loop (car x2) oa))
+         (x4 (lg/record-and-check-loop (car x3) oa))
+         ;; Consecutive failures across different tools trigger 'break-fail.
+         (f1 (lg/record-and-check-loop s0 of1))
+         (f2 (lg/record-and-check-loop (car f1) of2))
+         (f3 (lg/record-and-check-loop (car f2) of3))
+         ;; Window eviction: window=2 must not detect A-B-A-B or 3rd repeat.
+         (sw (lg/make-loop-guard 3 3 2))
+         (w1 (lg/record-and-check-loop sw oa))
+         (w2 (lg/record-and-check-loop (car w1) ob))
+         (w3 (lg/record-and-check-loop (car w2) oa))
+         (w4 (lg/record-and-check-loop (car w3) ob))
+         ;; Ok resets consecutive fail count.
+         (g1 (lg/record-and-check-loop s0 of1))
+         (g2 (lg/record-and-check-loop (car g1) of2))
+         (g3 (lg/record-and-check-loop (car g2) oc))
+         (g4 (lg/record-and-check-loop (car g3) of3)))
+    (and
+      (chk-i64 "lg-def-mr" (lg/loopguardstate-max-repeat sd) 3)
+      (chk-i64 "lg-def-mf" (lg/loopguardstate-max-consec-fail sd) 3)
+      (chk-i64 "lg-def-win" (lg/loopguardstate-window sd) 16)
+      (chk-i64 "lg-neg-mf" (lg/loopguardstate-max-consec-fail sn) 3)
+      (chk-i64 "lg-raw0-mr" (lg/loopguardstate-max-repeat (car z1)) 3)
+      (chk-i64 "lg-raw0-mf" (lg/loopguardstate-max-consec-fail (car z1)) 3)
+      (chk-i64 "lg-raw0-win" (lg/loopguardstate-window (car z1)) 16)
+      (chk-sym "lg-raw0-rep2" (cdr z2) 'warn-repeat)
+      (chk-sym "lg-raw0-rep3" (cdr z3) 'break-repeat)
+      (chk-sym "lg-raw0-fail3" (cdr zf3) 'break-fail)
+      (chk-sym "lg-mr2-1" (cdr m1) 'continue)
+      (chk-sym "lg-mr2-2" (cdr m2) 'break-repeat)
+      (chk-sym "lg-diff-args" (cdr d2) 'continue)
+      (chk-sym "lg-diff-tool" (cdr d3) 'continue)
+      (chk-sym "lg-rep-1" (cdr r1) 'continue)
+      (chk-sym "lg-rep-2" (cdr r2) 'warn-repeat)
+      (chk-sym "lg-rep-3" (cdr r3) 'break-repeat)
+      (chk-sym "lg-osc-1" (cdr o1) 'continue)
+      (chk-sym "lg-osc-2" (cdr o2) 'continue)
+      (chk-sym "lg-osc-3" (cdr o3) 'warn-repeat)
+      (chk-sym "lg-osc-4" (cdr o4) 'break-oscillate)
+      (chk-sym "lg-same-not-osc" (cdr x4) 'warn-repeat)
+      (chk-sym "lg-fail-1" (cdr f1) 'continue)
+      (chk-sym "lg-fail-2" (cdr f2) 'continue)
+      (chk-sym "lg-fail-3" (cdr f3) 'break-fail)
+      (chk-sym "lg-win-evict" (cdr w4) 'continue)
+      (chk-sym "lg-fail-reset" (cdr g4) 'continue)
+      (chk-str "lg-err-sig" (lg/callobs-err-sig of1) "exit=1")
+      (chk-i64 "lg-hist-len" (len (lg/loopguardstate-history (car w4))) 2))))
+
+;; Verify tool-output micro-compaction prefix preservation, placeholder parser, and idempotency.
+(def- test-micro-compact () -> bool !io
+  (let* ((big (repeat-str "x" 120))
+         (e-sys (lg/make-msgentry "system" big))
+         (e-tool (lg/make-msgentry "tool" big))
+         (e-eq (lg/make-msgentry "tool" "12345"))
+         (e-gt (lg/make-msgentry "tool" "123456"))
+         (e-up (lg/make-msgentry "TOOL" big))
+         (e-asst (lg/make-msgentry "assistant" big))
+         (e-rec (lg/make-msgentry "tool" big))
+         (entries (list e-sys e-tool e-eq e-gt e-up e-asst e-rec))
+         (out1 (lg/micro-compact-outputs entries 2 5))
+         (out2 (lg/micro-compact-outputs out1 2 5))
+         (out-zero (lg/micro-compact-outputs (list (lg/make-msgentry "tool" "x")) 0 0))
+         (out-neg (lg/micro-compact-outputs (list (lg/make-msgentry "tool" "x")) -2 -2))
+         (placeholders
+           (list (lg/make-msgentry "tool" "[pruned:0B]")
+                 (lg/make-msgentry "tool" "[pruned:9B]")
+                 (lg/make-msgentry "tool" "[pruned:1aB]")
+                 (lg/make-msgentry "tool" "[pruned:/B]")
+                 (lg/make-msgentry "tool" "[pruned::B]")
+                 (lg/make-msgentry "tool" "[pruned:12X]")
+                 (lg/make-msgentry "tool" "[pruned:12B!")
+                 (lg/make-msgentry "tool" "[pruned:B]")))
+         (ph-out (lg/micro-compact-outputs placeholders 0 0)))
+    (and
+      (chk-str "mc-sys-untouched" (lg/msgentry-content (at out1 0)) big)
+      (chk-str "mc-tool-pruned" (lg/msgentry-content (at out1 1)) "[pruned:120B]")
+      (chk-str "mc-min-eq-kept" (lg/msgentry-content (at out1 2)) "12345")
+      (chk-str "mc-min-gt-pruned" (lg/msgentry-content (at out1 3)) "[pruned:6B]")
+      (chk-str "mc-upper-role-pruned" (lg/msgentry-content (at out1 4)) "[pruned:120B]")
+      (chk-str "mc-upper-role-preserved" (lg/msgentry-role (at out1 4)) "TOOL")
+      (chk-str "mc-recent-asst" (lg/msgentry-content (at out1 5)) big)
+      (chk-str "mc-cutoff-eq-kept" (lg/msgentry-content (at out1 6)) big)
+      (chk-str "mc-idempotent-1" (lg/msgentry-content (at out2 1)) "[pruned:120B]")
+      (chk-str "mc-idempotent-4" (lg/msgentry-content (at out2 4)) "[pruned:120B]")
+      (chk-str "mc-zero-kr-mb" (lg/msgentry-content (at out-zero 0)) "[pruned:1B]")
+      (chk-str "mc-neg-kr-mb" (lg/msgentry-content (at out-neg 0)) "[pruned:1B]")
+      (chk-str "mc-ph-0b" (lg/msgentry-content (at ph-out 0)) "[pruned:0B]")
+      (chk-str "mc-ph-9b" (lg/msgentry-content (at ph-out 1)) "[pruned:9B]")
+      (chk-str "mc-ph-alpha" (lg/msgentry-content (at ph-out 2)) "[pruned:12B]")
+      (chk-str "mc-ph-slash" (lg/msgentry-content (at ph-out 3)) "[pruned:11B]")
+      (chk-str "mc-ph-colon" (lg/msgentry-content (at ph-out 4)) "[pruned:11B]")
+      (chk-str "mc-ph-noB" (lg/msgentry-content (at ph-out 5)) "[pruned:12B]")
+      (chk-str "mc-ph-nobr" (lg/msgentry-content (at ph-out 6)) "[pruned:12B]")
+      (chk-str "mc-ph-short" (lg/msgentry-content (at ph-out 7)) "[pruned:10B]")
+      (chk "mc-empty" (null (lg/micro-compact-outputs nil 3 10))))))
+
+;; Verify smart inline truncation, exact head/tail/dropped counts, artifact sanitization, and UTF-8 cuts.
+(def- test-smart-truncate () -> bool !io
+  (let* ((short "hello world")
+         (exact-same (lg/smart-truncate-output short 11 "art-1"))
+         (zero (lg/smart-truncate-output short 0 "art-1"))
+         (alpha (repeat-str "0123456789" 10))
+         ;; Worst marker for n=100, aid="x": len("\n...[truncated 100 chars; artifact=x]...\n") = 41.
+         (t-b0 (lg/smart-truncate-output alpha 41 "x"))
+         (t-even (lg/smart-truncate-output alpha 51 "x"))
+         (t-odd (lg/smart-truncate-output alpha 52 "x"))
+         (t-bounds (lg/smart-truncate-output alpha 80 "09AZaz-_.:/ [@`{~"))
+         (id128 (repeat-str "a" 128))
+         (id130 (repeat-str "a" 130))
+         (t-id128 (lg/smart-truncate-output alpha 50 id128))
+         (t-id130 (lg/smart-truncate-output alpha 50 id130))
+         (t-empty-id (lg/smart-truncate-output alpha 60 ""))
+         ;; 3-byte UTF-8 sequence (0xE2 0x82 0xAC) placed across both head and tail cut points.
+         (u3 (cat (one-byte 226) (one-byte 130) (one-byte 172)))
+         (u-str (cat (repeat-str "a" 10) u3 (repeat-str "b" 40) u3 (repeat-str "c" 10)))
+         (t-u (lg/smart-truncate-output u-str 63 "u"))
+         (u-head-end (string-find t-u "\n...[truncated " 0))
+         (t-u-tail-pos (fx+ (string-find t-u "]...\n" 0) 5))
+         (b-raw (cat (one-byte 128) (one-byte 128) (repeat-str "z" 60)))
+         (t-raw (lg/smart-truncate-output b-raw 42 "r"))
+         (t-raw-head (string-find t-raw "\n...[truncated " 0)))
+    (and
+      (chk-str "st-exact-same" exact-same short)
+      (chk-str "st-zero" zero "")
+      (chk-str "st-budget-zero" t-b0 "\n...[truncated 100 chars; artifact=x]...\n")
+      (chk-str "st-even-exact" t-even "01234\n...[truncated 90 chars; artifact=x]...\n56789")
+      (chk-str "st-odd-exact" t-odd "012345\n...[truncated 89 chars; artifact=x]...\n56789")
+      (chk "st-id-bounds" (fx>= (string-find t-bounds "artifact=09AZaz-_.:_______]...\n" 0) 0))
+      (chk "st-id-128" (fx>= (string-find t-id128 (cat "artifact=" id128 "]...\n") 0) 0))
+      (chk "st-id-130-capped" (fx>= (string-find t-id130 (cat "artifact=" id128 "]...\n") 0) 0))
+      (chk "st-default-aid" (fx>= (string-find t-empty-id "artifact=none]...\n" 0) 0))
+      (chk "st-utf8-bounded" (fx<= (len t-u) 63))
+      (chk-i64 "st-utf8-head-safe" u-head-end 10)
+      (chk-str "st-utf8-tail-safe" (sub t-u t-u-tail-pos (len t-u)) (repeat-str "c" 10))
+      (chk-i64 "st-raw-cont-safe" t-raw-head 0))))
+
+;; Verify mode-aware tool schema filtering, trimming, sorting, fallback cost, and budget cap.
+(def- test-filter-tools () -> bool !io
+  (let* ((tools (list "write" " read " "\tgrep\t" "   " "" "read" "git_diff" "custom_nuke" "find" "todo" "ls" "list" "list_subagents"))
+         (costs (list (cons "find" 100) (cons "grep" 100) (cons "read" -5) (cons "todo" 0)))
+         (m-plan (lg/filter-tool-names-by-mode "plan" tools costs 0))
+         (m-rev (lg/filter-tool-names-by-mode "REVIEW" tools costs 0))
+         (m-act (lg/filter-tool-names-by-mode "act" tools costs 0))
+         (m-unk (lg/filter-tool-names-by-mode "mystery" tools costs 0))
+         (m-cap (lg/filter-tool-names-by-mode "plan" (list "find" "grep" "read" "todo") costs 100))
+         ;; Fallback cost for "read" (len 4): 64 + (4+3)/4 = 65.
+         (m-fb-fit (lg/filter-tool-names-by-mode "plan" (list "read") nil 65))
+         (m-fb-miss (lg/filter-tool-names-by-mode "plan" (list "read") nil 64))
+         (m-sort (lg/filter-tool-names-by-mode "act" (list "ab" "a" "aa" "b" "a") nil 0)))
+    (and
+      (chk-slist "ft-plan" m-plan (list "find" "grep" "list" "list_subagents" "ls" "read" "todo"))
+      (chk-slist "ft-plan-codegraph" (lg/filter-tool-names-by-mode "plan" (list "codegraph" "write") nil 0) (list "codegraph"))
+      (chk-slist "ft-review" m-rev (list "find" "git_diff" "grep" "list" "list_subagents" "ls" "read" "todo"))
+      (chk-slist "ft-act" m-act (list "custom_nuke" "find" "git_diff" "grep" "list" "list_subagents" "ls" "read" "todo" "write"))
+      (chk-slist "ft-unknown-fail-closed" m-unk m-plan)
+      (chk-slist "ft-neg-zero-cost-cap" m-cap (list "find" "read" "todo"))
+      (chk-slist "ft-fallback-exact-fit" m-fb-fit (list "read"))
+      (chk "ft-fallback-miss" (null m-fb-miss))
+      (chk-slist "ft-prefix-sort" m-sort (list "a" "aa" "ab" "b"))
+      (chk "ft-empty-input" (null (lg/filter-tool-names-by-mode "act" nil nil 0))))))
+
+;; Verify branchable tree-session DAG add/path/children/format and cycle/depth guards.
+(def- test-tree-dag () -> bool !io
+  (let* ((n0 (wf/make-treenode "r" "" "root prompt" "user"))
+         (n1 (wf/make-treenode "a1" "r" "branch a" "assistant"))
+         (n2 (wf/make-treenode "b1" "r" "branch b" "assistant"))
+         (n3 (wf/make-treenode "a2" "a1" "follow up" "user"))
+         (nodes (match (wf/tree-add-node nil n0)
+                  ((res/Err _) nil)
+                  ((res/Ok xs)
+                   (match (wf/tree-add-node xs n1)
+                     ((res/Err _) nil)
+                     ((res/Ok xs1)
+                      (match (wf/tree-add-node xs1 n2)
+                        ((res/Err _) nil)
+                        ((res/Ok xs2)
+                         (match (wf/tree-add-node xs2 n3)
+                           ((res/Err _) nil)
+                           ((res/Ok xs3) xs3)))))))))
+         (e-empty (wf/tree-add-node nodes (wf/make-treenode "" "r" "bad" "user")))
+         (e-dup (wf/tree-add-node nodes n1))
+         (e-self (wf/tree-add-node nodes (wf/make-treenode "s" "s" "self" "user")))
+         (e-miss (wf/tree-add-node nodes (wf/make-treenode "x" "nope" "orphan" "user")))
+         (path-ok (wf/tree-path-to-root nodes "a2"))
+         (path-empty (wf/tree-path-to-root nodes ""))
+         (path-miss (wf/tree-path-to-root nodes "missing"))
+         (cyc (list (wf/make-treenode "c1" "c2" "one" "user")
+                    (wf/make-treenode "c2" "c1" "two" "assistant")))
+         (path-cyc (wf/tree-path-to-root cyc "c1"))
+         (root-cyc (list (wf/make-treenode "r" "" "root" "user")
+                         (wf/make-treenode "c" "r" "child" "assistant")
+                         (wf/make-treenode "r" "c" "back" "user")))
+         (rc-sum (wf/tree-format-summary root-cyc "r"))
+         (deep66 (build-deep-tree-loop 0 66 nil))
+         (deep-sum (wf/tree-format-summary deep66 "n2"))
+         (lin3 (list (wf/make-treenode "r" "" "root" "user")
+                     (wf/make-treenode "m" "r" "mid" "assistant")
+                     (wf/make-treenode "l" "m" "leaf" "user")))
+         (lin3-path (wf/tree-path-to-root lin3 "l"))
+         (summary (wf/tree-format-summary nodes "a2")))
+    (and
+      (chk-i64 "tree-len" (len nodes) 4)
+      (chk "tree-err-empty" (match e-empty ((res/Err m) (fx>= (string-find m "empty" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-err-dup" (match e-dup ((res/Err m) (fx>= (string-find m "duplicate" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-err-self" (match e-self ((res/Err m) (fx>= (string-find m "own parent" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-err-miss" (match e-miss ((res/Err m) (fx>= (string-find m "missing parent" 0) 0)) ((res/Ok _) nil)))
+      (chk-i64 "tree-children-root" (len (wf/tree-children nodes "r")) 2)
+      (chk "tree-path-ok" (match path-ok
+                            ((res/Err _) nil)
+                            ((res/Ok ps)
+                             (and (fx= (len ps) 3)
+                                  (equal (wf/treenode-id (at ps 0)) "r")
+                                  (equal (wf/treenode-id (at ps 1)) "a1")
+                                  (equal (wf/treenode-id (at ps 2)) "a2")))))
+      (chk "tree-path-empty" (match path-empty ((res/Err m) (fx>= (string-find m "empty" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-path-miss" (match path-miss ((res/Err m) (fx>= (string-find m "missing" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-path-cycle" (match path-cyc ((res/Err m) (fx>= (string-find m "cycle" 0) 0)) ((res/Ok _) nil)))
+      (chk "tree-summary-active" (fx>= (string-find summary "a2 [user] follow up *" 0) 0))
+      (chk "tree-summary-root-unmarked" (fx< (string-find summary "r [user] root prompt *" 0) 0))
+      (chk "tree-summary-branch" (fx>= (string-find summary "|-- a1 [assistant]" 0) 0))
+      (chk "tree-summary-cyc" (fx>= (string-find rc-sum "[cycle]" 0) 0))
+      (chk "tree-summary-depth-cap" (and (fx>= (string-find deep-sum "n63" 0) 0)
+                                         (fx< (string-find deep-sum "n64" 0) 0)))
+      (chk "tree-lin3-ok" (match lin3-path ((res/Ok ps) (fx= (len ps) 3)) ((res/Err _) nil)))
+      (chk-str "tree-summary-empty" (wf/tree-format-summary nil "") "(empty tree)")
+      (chk-str "tree-summary-no-root" (wf/tree-format-summary cyc "c1") "(no root nodes)"))))
+
+;; Verify recipe parsing, validation, and single-pass non-recursive variable expansion.
+(def- test-recipes () -> bool !io
+  (let* ((raw (cat "# sample recipe\n"
+                   "name=fix-tests\n"
+                   "description=Fix failing test suite\n"
+                   "author=ignored\n"
+                   "vars: target, , issue, target, \n"
+                   "prompt: Inspect {{target}} and resolve {{issue}}.\n"
+                   "Leave {{unknown}} intact.\n"))
+         (parsed (wf/parse-recipe-spec raw))
+         (p-inline (wf/parse-recipe-spec "name=i\nvars: alpha, beta\nprompt: only inline"))
+         (p-tail (wf/parse-recipe-spec "name=t\nprompt:\nonly tail\nline2"))
+         (bad-empty (wf/parse-recipe-spec ""))
+         (bad-eq0 (wf/parse-recipe-spec "=val\nprompt: hi"))
+         (bad-hdr (wf/parse-recipe-spec "not-a-kv-line\nprompt: hi"))
+         (bad-noprompt (wf/parse-recipe-spec "name=x\nvars=a"))
+         (bad-body (wf/parse-recipe-spec "name=x\nprompt:   "))
+         (cyc-binds (list (cons "a" "{{b}}") (cons "b" "{{a}}")))
+         (cyc-out (wf/expand-recipe-vars "start={{a}},mid={{b}},raw={{z}},open={{unclosed{" cyc-binds)))
+    (and
+      (chk "rec-parse-ok"
+           (match parsed
+             ((res/Err _) nil)
+             ((res/Ok sp)
+              (let ((ok-v (wf/validate-recipe-vars sp (list (cons "target" "a.aln") (cons "issue" "bug"))))
+                    (miss-v (wf/validate-recipe-vars sp (list (cons "target" "a.aln"))))
+                    (emp-v (wf/validate-recipe-vars sp (list (cons "target" "a.aln") (cons "issue" "  "))))
+                    (exp (wf/expand-recipe-vars (wf/recipespec-prompt sp)
+                                                (list (cons "target" "a.aln") (cons "issue" "bug")))))
+                (and (equal (wf/recipespec-name sp) "fix-tests")
+                     (equal (wf/recipespec-description sp) "Fix failing test suite")
+                     (str-list-eq-p (wf/recipespec-vars sp) (list "target" "issue"))
+                     (equal (wf/recipespec-prompt sp) "Inspect {{target}} and resolve {{issue}}.\nLeave {{unknown}} intact.\n")
+                     (match ok-v ((res/Ok b) b) ((res/Err _) nil))
+                     (match miss-v ((res/Err _) t) ((res/Ok _) nil))
+                     (match emp-v ((res/Err _) t) ((res/Ok _) nil))
+                     (equal exp "Inspect a.aln and resolve bug.\nLeave {{unknown}} intact.\n"))))))
+      (chk "rec-inline-only" (match p-inline
+                               ((res/Ok sp)
+                                (and (equal (wf/recipespec-prompt sp) "only inline")
+                                     (str-list-eq-p (wf/recipespec-vars sp) (list "alpha" "beta"))))
+                               ((res/Err _) nil)))
+      (chk "rec-tail-only" (match p-tail ((res/Ok sp) (equal (wf/recipespec-prompt sp) "only tail\nline2")) ((res/Err _) nil)))
+      (chk "rec-bad-empty" (match bad-empty ((res/Err m) (fx>= (string-find m "empty recipe" 0) 0)) ((res/Ok _) nil)))
+      (chk "rec-bad-eq0" (match bad-eq0 ((res/Err m) (fx>= (string-find m "invalid recipe" 0) 0)) ((res/Ok _) nil)))
+      (chk "rec-bad-hdr" (match bad-hdr ((res/Err _) t) ((res/Ok _) nil)))
+      (chk "rec-bad-noprompt" (match bad-noprompt ((res/Err _) t) ((res/Ok _) nil)))
+      (chk "rec-bad-body" (match bad-body ((res/Err _) t) ((res/Ok _) nil)))
+      (chk-str "rec-cyclic-single-pass" cyc-out "start={{b}},mid={{a}},raw={{z}},open={{unclosed{")
+      (chk-str "rec-trail-brace" (wf/expand-recipe-vars "a{" nil) "a{")
+      (chk-str "rec-prior-close" (wf/expand-recipe-vars "}} {{a}}" (list (cons "a" "ok"))) "}} ok"))))
+
+;; Verify @file/@dir extraction skips emails/URLs, blocks traversal/abs paths, dedups, and caps.
+(def- test-at-refs () -> bool !io
+  (let* ((txt (cat "Check @src/main.aln, (@tests/pit_flow_test.aln) and @src/alien_harness/ "
+                   "dup @src/main.aln email user@host.com url https://example.com/@handle "
+                   "@ @. @../secret @/etc/passwd @a/../b @a://b @a\\b @09AZaz._-. @ok/f1.aln @ok/f2.aln"))
+         (refs (wf/extract-at-refs txt 5))
+         (refs-zero (wf/extract-at-refs txt 0))
+         (refs-neg (wf/extract-at-refs txt -2)))
+    (and
+      (chk-slist "at-max-5" refs (list "src/main.aln" "tests/pit_flow_test.aln" "src/alien_harness/" "09AZaz._-" "ok/f1.aln"))
+      (chk "at-max-0" (null refs-zero))
+      (chk "at-max-neg" (null refs-neg))
+      (chk-slist "at-trail-comma" (wf/extract-at-refs "@a.aln, @b.aln. @c.aln:" 5) (list "a.aln" "b.aln" "c.aln")))))
+
+;; Verify microagent glob matcher, dedup, deterministic order, and max-chars cap.
+(def- test-micro-rules () -> bool !io
+  (let* ((r-empty (wf/make-microrule "" "**" "ignored"))
+         (r-z (wf/make-microrule "ba" "src/**/*.aln" "follow alien style"))
+         (r-a (wf/make-microrule "a" "tests/*.aln" "add tests"))
+         (r-aa (wf/make-microrule "aa" "docs/?.md" "short doc"))
+         (r-ab (wf/make-microrule "ab" "lib/*" "lib rule"))
+         (r-a-dup (wf/make-microrule "a" "**/*.aln" "duplicate name ignored"))
+         (r-miss1 (wf/make-microrule "m1" "tests/*.aln" "no cross slash"))
+         (r-miss2 (wf/make-microrule "m2" "docs/?.md" "no slash qmark"))
+         (r-miss3 (wf/make-microrule "m3" "src/foo.aln" "mismatch"))
+         (r-deep (wf/make-microrule "deep" "src/**/*.aln" "multi dir"))
+         (r-pre1 (wf/make-microrule "abc" "**" "p1"))
+         (r-pre2 (wf/make-microrule "ab" "**" "p2"))
+         (r-pre3 (wf/make-microrule "a" "**" "p3"))
+         (r-pre4 (wf/make-microrule "b" "**" "p4"))
+         (r-pre5 (wf/make-microrule "ba" "**" "p5"))
+         (rules (list r-empty r-z r-a r-aa r-ab r-a-dup r-miss3))
+         (paths (list "src/alien_harness/loop_guard.aln" "tests/a.aln" "docs/x.md" "lib/y.aln"))
+         (matched (wf/match-micro-rules rules paths 1000))
+         (pre-sorted (wf/match-micro-rules (list r-pre5 r-pre4 r-pre1 r-pre2 r-pre3) paths 1000))
+         (deep-hit (wf/match-micro-rules (list r-deep) (list "src/a/b/c/d.aln") 100))
+         (pat-short (wf/match-micro-rules (list (wf/make-microrule "s" "abc" "x")) (list "abcde") 100))
+         (pat-long (wf/match-micro-rules (list (wf/make-microrule "l" "abcde" "x")) (list "abc") 100))
+         (star-miss (wf/match-micro-rules (list (wf/make-microrule "sm" "*z" "x")) (list "ab") 100))
+         (star-end (wf/match-micro-rules (list (wf/make-microrule "se" "*a" "x")) (list "bba") 100))
+         (dstar-start (wf/match-micro-rules (list (wf/make-microrule "ds" "**/z.aln" "x")) (list "a/b/z.aln") 100))
+         (exact-cap (wf/match-micro-rules (list r-a r-aa) paths (fx+ (len "add tests") (len "short doc"))))
+         (tight-cap (wf/match-micro-rules (list r-a r-aa) paths (fx- (fx+ (len "add tests") (len "short doc")) 1)))
+         (no-cross (wf/match-micro-rules (list r-miss1) (list "tests/sub/a.aln") 100))
+         (no-qslash (wf/match-micro-rules (list r-miss2) (list "docs//.md") 100))
+         (zero (wf/match-micro-rules rules paths 0))
+         (neg (wf/match-micro-rules rules paths -5))
+         (no-paths (wf/match-micro-rules rules nil 100)))
+    (and
+      (chk-i64 "mr-len" (len matched) 4)
+      (chk-str "mr-ord-0" (wf/microrule-name (at matched 0)) "a")
+      (chk-str "mr-ord-0-body" (wf/microrule-body (at matched 0)) "add tests")
+      (chk-str "mr-ord-1" (wf/microrule-name (at matched 1)) "aa")
+      (chk-str "mr-ord-2" (wf/microrule-name (at matched 2)) "ab")
+      (chk-str "mr-ord-3" (wf/microrule-name (at matched 3)) "ba")
+      (chk-i64 "mr-exact-cap" (len exact-cap) 2)
+      (chk-i64 "mr-tight-cap" (len tight-cap) 1)
+      (chk "mr-no-cross-slash" (null no-cross))
+      (chk "mr-no-qmark-slash" (null no-qslash))
+      (chk "mr-zero" (null zero))
+      (chk "mr-neg" (null neg))
+      (chk "mr-no-paths" (null no-paths))
+      (chk-slist "mr-pre-sorted" (list (wf/microrule-name (at pre-sorted 0))
+                                       (wf/microrule-name (at pre-sorted 1))
+                                       (wf/microrule-name (at pre-sorted 2))
+                                       (wf/microrule-name (at pre-sorted 3))
+                                       (wf/microrule-name (at pre-sorted 4)))
+                 (list "a" "ab" "abc" "b" "ba"))
+      (chk-i64 "mr-deep-dstar" (len deep-hit) 1)
+      (chk "mr-pat-short" (null pat-short))
+      (chk "mr-pat-long" (null pat-long))
+      (chk "mr-star-miss" (null star-miss))
+      (chk-i64 "mr-star-end" (len star-end) 1)
+      (chk-i64 "mr-dstar-start" (len dstar-start) 1))))
+
+;; Verify todo checklist upsert/board, role model pair resolver, and trajectory scoring.
+(def- test-todo-pair-score () -> bool !io
+  (let* ((t1 (wf/todo-upsert nil (wf/make-todoitem "1" "design" 'done)))
+         (items1 (match t1 ((res/Ok xs) xs) ((res/Err _) nil)))
+         (t2 (wf/todo-upsert items1 (wf/make-todoitem "2" "code" 'in_progress)))
+         (items2 (match t2 ((res/Ok xs) xs) ((res/Err _) nil)))
+         (t3 (wf/todo-upsert items2 (wf/make-todoitem "3" "deploy" 'blocked)))
+         (items3 (match t3 ((res/Ok xs) xs) ((res/Err _) nil)))
+         (t4 (wf/todo-upsert items3 (wf/make-todoitem "2" "code done" 'pending)))
+         (items4 (match t4 ((res/Ok xs) xs) ((res/Err _) nil)))
+         (bad-st (wf/todo-upsert items4 (wf/make-todoitem "9" "bad" 'bogus)))
+         (bad-id (wf/todo-upsert items4 (wf/make-todoitem "" "bad" 'done)))
+         (board (wf/todo-format-board items3))
+         (p-def (wf/resolve-role-model-pair " primary-m " " " ""))
+         (p-full (wf/resolve-role-model-pair "primary-m" "arch-m" "edit-m"))
+         (steps (list (wf/make-trajectorystep 1 "read" t 100 50 80)
+                      (wf/make-trajectorystep 2 "edit" nil 100 50 20)
+                      (wf/make-trajectorystep 3 "test" t 200 100 100)
+                      (wf/make-trajectorystep 4 "done" t -5 -5 -5)))
+         (sc (wf/score-trajectory steps t))
+         (sc-over (wf/score-trajectory (list (wf/make-trajectorystep 1 "read" t 100 10 250)) t))
+         (sc-exact (wf/score-trajectory (list (wf/make-trajectorystep 1 "read" t 100 10 100)) t))
+         (sc0 (wf/score-trajectory nil nil)))
+    (and
+      (chk-i64 "todo-len-after-upsert" (len items4) 3)
+      (chk-str "todo-updated-text" (wf/todoitem-text (at items4 1)) "code done")
+      (chk-sym "todo-updated-st" (wf/todoitem-status (at items4 1)) 'pending)
+      (chk "todo-bad-status" (match bad-st ((res/Err _) t) ((res/Ok _) nil)))
+      (chk "todo-bad-id" (match bad-id ((res/Err _) t) ((res/Ok _) nil)))
+      (chk "todo-board-hdr" (fx>= (string-find board "Tasks: 1/3 done, 1 active, 1 blocked" 0) 0))
+      (chk "todo-board-done" (fx>= (string-find board "[x] 1: design" 0) 0))
+      (chk "todo-board-act" (fx>= (string-find board "[~] 2: code" 0) 0))
+      (chk "todo-board-blk" (fx>= (string-find board "[!] 3: deploy" 0) 0))
+      (chk-str "todo-empty-board" (wf/todo-format-board nil) "Tasks: 0/0 done")
+      (chk-str "pair-def-arch" (car p-def) "primary-m")
+      (chk-str "pair-def-edit" (cdr p-def) "primary-m")
+      (chk-str "pair-full-arch" (car p-full) "arch-m")
+      (chk-str "pair-full-edit" (cdr p-full) "edit-m")
+      (chk-i64 "sc-steps" (wf/trajectoryscore-steps sc) 4)
+      (chk-i64 "sc-ok" (wf/trajectoryscore-ok-steps sc) 3)
+      (chk-i64 "sc-err" (wf/trajectoryscore-err-steps sc) 1)
+      (chk-i64 "sc-in" (wf/trajectoryscore-total-in sc) 400)
+      (chk-i64 "sc-out" (wf/trajectoryscore-total-out sc) 200)
+      (chk-i64 "sc-hit" (wf/trajectoryscore-total-cache-hit sc) 200)
+      (chk-i64 "sc-comp-bps" (wf/trajectoryscore-completion-bps sc) 10000)
+      (chk-i64 "sc-err-bps" (wf/trajectoryscore-error-bps sc) 2500)
+      (chk-i64 "sc-hit-bps" (wf/trajectoryscore-cache-hit-bps sc) 5000)
+      (chk-i64 "sc-eff-bps" (wf/trajectoryscore-efficiency-bps sc) 6750)
+      (chk-i64 "sc-over-hit-clamped" (wf/trajectoryscore-cache-hit-bps sc-over) 10000)
+      (chk-i64 "sc-exact-hit" (wf/trajectoryscore-cache-hit-bps sc-exact) 10000)
+      (chk-i64 "sc0-comp" (wf/trajectoryscore-completion-bps sc0) 0)
+      (chk-i64 "sc0-eff" (wf/trajectoryscore-efficiency-bps sc0) 0))))
+
+;; Run micro-benchmark stress loops over huge truncation, cyclic recipe vars, and deep DAG cycle guard.
+(def- bench-loop ((iters i64) (huge str) (cyc-tpl str) (cyc-binds (list (pair str str)))
+                  (deep-cyc (list wf/TreeNode)) (leaf-id str) (ok bool)) -> bool
+  (if (fx<= iters 0)
+    ok
+    (let* ((tr (lg/smart-truncate-output huge 4096 "bench-art"))
+           (ex (wf/expand-recipe-vars cyc-tpl cyc-binds))
+           (cp (wf/tree-path-to-root deep-cyc leaf-id))
+           (step-ok (and ok
+                         (fx<= (len tr) 4096)
+                         (fx>= (string-find ex "{{b}}" 0) 0)
+                         (match cp ((res/Err _) t) ((res/Ok _) nil)))))
+      (bench-loop (fx- iters 1) huge cyc-tpl cyc-binds deep-cyc leaf-id step-ok))))
+
+;; Execute stress and timing benchmark for key worst-case paths.
+(def- test-stress-bench () -> bool !io
+  (let* ((huge (repeat-str "abcdefghij0123456789\n" 5000))
+         (cyc-tpl (repeat-str "{{a}} " 20))
+         (cyc-binds (list (cons "a" "{{b}}") (cons "b" "{{a}}")))
+         (lin (build-deep-tree-loop 0 200 nil))
+         (deep-cyc (cons (wf/make-treenode "n0" "n199" "root-cyc" "user") (cdr lin)))
+         (t0 (sys-time-ns))
+         (ok (bench-loop 25 huge cyc-tpl cyc-binds deep-cyc "n199" t))
+         (t1 (sys-time-ns))
+         (ms (fx/ (fx- t1 t0) 1000000)))
+    (print (cat "[BENCH] pit_flow_test 25x (105KB trunc + cyclic recipe + 200-node DAG cycle): " (str ms) " ms"))
+    (chk "stress-bench-ok" ok)))
+
+;; Standalone entry point running all loop_guard and workflow_ext tests.
+(def xa-cli-main () -> i64 !io
+  (let ((ok (and (test-loop-guard-breaker)
+                 (test-micro-compact)
+                 (test-smart-truncate)
+                 (test-filter-tools)
+                 (test-tree-dag)
+                 (test-recipes)
+                 (test-at-refs)
+                 (test-micro-rules)
+                 (test-todo-pair-score)
+                 (test-stress-bench))))
+    (if ok
+      (progn
+        (print "[PASS] pit_flow_test: loop_guard + workflow_ext unit, boundary, and stress suites passed")
+        0)
+      1)))

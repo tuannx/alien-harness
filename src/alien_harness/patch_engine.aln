@@ -1,0 +1,544 @@
+;;; src/alien_harness/patch_engine.aln -- Pure unified patch parser, applier, FNV-1a freshness, diagnostics
+;;; Verifies cleanly with --strict-types --caps none. Atomic all-or-nothing batch validation.
+
+(module alien_harness.patch_engine
+  (export
+    PatchHunk make-patchhunk patchhunk-old-lines patchhunk-new-lines patchhunk-hint
+    PatchOp PatchAdd PatchUpdate PatchDelete
+    PatchBatchResult make-patchbatchresult patchbatchresult-files
+    patchbatchresult-applied patchbatchresult-added patchbatchresult-updated patchbatchresult-deleted
+    DiagIssue make-diagissue diagissue-line diagissue-col diagissue-kind diagissue-msg
+    validate-patch-path parse-patch-ops apply-update-hunks dry-run-patch-batch
+    fnv64-hex freshness-empty record-file-read check-file-freshness
+    format-edit-diagnostics)
+
+  (import result :as res)
+
+  (struct PatchHunk (old-lines (list str)) (new-lines (list str)) (hint str))
+  (data PatchOp (PatchAdd (path str) (content str)) (PatchUpdate (path str) (hunks (list PatchHunk))) (PatchDelete (path str)))
+  (struct PatchBatchResult (files (map str str)) (applied i64) (added i64) (updated i64) (deleted i64))
+  (struct DiagIssue (line i64) (col i64) (kind str) (msg str))
+
+  ;; Compact constructor accessors.
+  ;; Maximum allowed relative patch path length in bytes.
+  (def- max-patch-path-len () -> i64 4096)
+  ;; Maximum diagnostic issues rendered by format-edit-diagnostics.
+  (def- max-diag-issues () -> i64 20)
+
+  ;; Strip one trailing CR byte from a line string.
+  (def- strip-cr ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13)) (sub s 0 (fx- n 1)) s)))
+
+  ;; True when s starts with prefix.
+  (def- starts-with-p ((s str) (prefix str)) -> bool
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
+
+  ;; Scan s for disallowed path bytes (NUL, backslash, CR, LF).
+  (def- bad-path-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 0) (fx= b 92) (fx= b 10) (fx= b 13))
+          t
+          (bad-path-byte-p s (fx+ i 1) n)))))
+
+  ;; Verify no path segment is ".." or "." or empty (double slash).
+  (def- bad-path-seg-p ((s str) (i i64) (n i64)) -> bool
+    (let* ((sl (string-find s "/" i))
+           (end (if (fx< sl 0) n sl))
+           (seg (sub s i end)))
+      (cond
+        ((or (equal seg "..") (equal seg ".") (fx= (len seg) 0)) t)
+        ((fx< sl 0) nil)
+        (t (bad-path-seg-p s (fx+ sl 1) n)))))
+
+  ;; Validate a relative patch path (rejects empty, leading /, .., NUL, backslash, CR/LF, >4096B).
+  (def validate-patch-path ((path str)) -> (res/Result str str)
+    (let ((n (len path)))
+      (cond
+        ((fx= n 0) (res/Err "empty patch path"))
+        ((fx> n (max-patch-path-len)) (res/Err "patch path exceeds 4096 bytes"))
+        ((fx= (byte path 0) 47) (res/Err (cat "absolute patch path forbidden: " path)))
+        ((bad-path-byte-p path 0 n) (res/Err "patch path contains forbidden byte"))
+        ((fx= (byte path (fx- n 1)) 47) (res/Err (cat "trailing slash in patch path: " path)))
+        ((bad-path-seg-p path 0 n) (res/Err (cat "invalid segment in patch path: " path)))
+        (t (res/Ok path)))))
+
+  ;; Split string s on LF into a list of lines (optional CR stripped for patch parsing).
+  (def- split-lines-loop ((s str) (i i64) (n i64) (do-strip-cr bool) (acc (list str))) -> (list str)
+    (let ((nl (string-find s "\n" i)))
+      (if (fx< nl 0)
+        (let ((tail (sub s i n)))
+          (reverse (cons (if do-strip-cr (strip-cr tail) tail) acc)))
+        (let ((ln (sub s i nl)))
+          (split-lines-loop s (fx+ nl 1) n do-strip-cr
+                            (cons (if do-strip-cr (strip-cr ln) ln) acc))))))
+
+  ;; Split s into lines and track whether s ended with a trailing newline.
+  (def- split-file-lines ((s str)) -> (pair (list str) bool)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (cons nil nil))
+        ((fx= (byte s (fx- n 1)) 10)
+         (cons (split-lines-loop (sub s 0 (fx- n 1)) 0 (fx- n 1) nil nil) t))
+        (t (cons (split-lines-loop s 0 n nil nil) nil)))))
+
+  ;; Join lines with LF using !strbuf, appending trailing LF when had-nl is true.
+  (def- join-lines-loop ((lines (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null lines)
+      sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car lines))))
+        (join-lines-loop (cdr lines) nil s2))))
+
+  ;; Render lines back to a file content string using !strbuf.
+  (def- join-file-lines ((lines (list str)) (had-nl bool)) -> str
+    (if (null lines)
+      ""
+      (let* (((s1 !strbuf) (join-lines-loop lines t (strbuf-new 256)))
+             ((s2 !strbuf) (if had-nl (strbuf-push-byte! s1 10) s1)))
+        (strbuf-to-str s2))))
+
+  ;; Parse lines of a "*** Add File:" block until the next "*** " header.
+  (def- parse-add-lines ((lines (list str)) (acc (list str)))
+      -> (res/Result (pair str (list str)) str)
+    (cond
+      ((null lines) (res/Err "unexpected EOF inside Add File block"))
+      ((starts-with-p (car lines) "*** ")
+       (res/Ok (cons (join-file-lines (reverse acc) (not (null acc))) lines)))
+      ((starts-with-p (car lines) "+")
+       (let ((ln (car lines)))
+         (parse-add-lines (cdr lines) (cons (sub ln 1 (len ln)) acc))))
+      (t (res/Err (cat "Add File line must start with '+': " (car lines))))))
+
+  ;; Parse one @@ hunk body until next "@@" or "*** " header.
+  (def- parse-hunk-body ((lines (list str)) (hint str) (olds (list str)) (news (list str)))
+      -> (res/Result (pair PatchHunk (list str)) str)
+    (if (null lines)
+      (res/Err "unexpected EOF inside Update File hunk")
+      (let ((ln (car lines)))
+        (cond
+          ((or (starts-with-p ln "@@") (starts-with-p ln "*** "))
+           (if (and (null olds) (null news))
+             (res/Err "empty patch hunk forbidden")
+             (res/Ok (cons (make-patchhunk (reverse olds) (reverse news) hint) lines))))
+          ((fx= (len ln) 0) (res/Err "empty line inside hunk (expected ' ', '-', or '+')"))
+          ((fx= (byte ln 0) 32)
+           (let ((body (sub ln 1 (len ln))))
+             (parse-hunk-body (cdr lines) hint (cons body olds) (cons body news))))
+          ((fx= (byte ln 0) 45)
+           (parse-hunk-body (cdr lines) hint (cons (sub ln 1 (len ln)) olds) news))
+          ((fx= (byte ln 0) 43)
+           (parse-hunk-body (cdr lines) hint olds (cons (sub ln 1 (len ln)) news)))
+          (t (res/Err (cat "invalid hunk line prefix: " ln)))))))
+
+  ;; Parse one or more @@ hunks inside an Update File op.
+  (def- parse-update-hunks ((lines (list str)) (acc (list PatchHunk)))
+      -> (res/Result (pair (list PatchHunk) (list str)) str)
+    (cond
+      ((null lines) (res/Err "unexpected EOF inside Update File block"))
+      ((starts-with-p (car lines) "*** ")
+       (if (null acc)
+         (res/Err "Update File op has zero hunks")
+         (res/Ok (cons (reverse acc) lines))))
+      ((starts-with-p (car lines) "@@")
+       (let* ((hdr (car lines))
+              (hint (if (fx> (len hdr) 2) (sub hdr 2 (len hdr)) "")))
+         (match (parse-hunk-body (cdr lines) hint nil nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (parse-update-hunks (cdr pr) (cons (car pr) acc))))))
+      (t (res/Err (cat "expected '@@' hunk header, got: " (car lines))))))
+
+  ;; True when all trailing lines after End Patch are empty.
+  (def- trailing-empty-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) t)
+      ((fx= (len (car lines)) 0) (trailing-empty-p (cdr lines)))
+      (t nil)))
+
+  ;; Parse patch ops after "*** Begin Patch" until "*** End Patch".
+  (def- parse-ops-loop ((lines (list str)) (seen (map str bool)) (acc (list PatchOp)))
+      -> (res/Result (list PatchOp) str)
+    (if (null lines)
+      (res/Err "missing '*** End Patch' footer")
+      (let ((hdr (car lines)))
+        (cond
+          ((equal hdr "*** End Patch")
+           (cond
+             ((not (trailing-empty-p (cdr lines))) (res/Err "unexpected trailing text after End Patch"))
+             ((null acc) (res/Err "empty patch contains zero operations"))
+             (t (res/Ok (reverse acc)))))
+          ((starts-with-p hdr "*** Add File: ")
+           (match (validate-patch-path (sub hdr 14 (len hdr)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p)
+              (if (map-has seen p)
+                (res/Err (cat "duplicate path in patch: " p))
+                (match (parse-add-lines (cdr lines) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr)
+                   (parse-ops-loop (cdr pr) (map-put seen p t) (cons (PatchAdd p (car pr)) acc))))))))
+          ((starts-with-p hdr "*** Update File: ")
+           (match (validate-patch-path (sub hdr 17 (len hdr)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p)
+              (if (map-has seen p)
+                (res/Err (cat "duplicate path in patch: " p))
+                (match (parse-update-hunks (cdr lines) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr)
+                   (parse-ops-loop (cdr pr) (map-put seen p t) (cons (PatchUpdate p (car pr)) acc))))))))
+          ((starts-with-p hdr "*** Delete File: ")
+           (match (validate-patch-path (sub hdr 17 (len hdr)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p)
+              (if (map-has seen p)
+                (res/Err (cat "duplicate path in patch: " p))
+                (parse-ops-loop (cdr lines) (map-put seen p t) (cons (PatchDelete p) acc))))))
+          (t (res/Err (cat "malformed patch header: " hdr)))))))
+
+  ;; Parse a unified multi-file patch delimited by "*** Begin Patch" / "*** End Patch".
+  (def parse-patch-ops ((patch str)) -> (res/Result (list PatchOp) str)
+    (if (fx= (len patch) 0)
+      (res/Err "empty patch input")
+      (let ((lines (split-lines-loop patch 0 (len patch) t nil)))
+        (if (or (null lines) (not (equal (car lines) "*** Begin Patch")))
+          (res/Err "missing '*** Begin Patch' header")
+          (parse-ops-loop (cdr lines) (map) nil)))))
+
+  ;; True when pat matches the prefix of haystack line list.
+  (def- lines-prefix-eq ((hay (list str)) (pat (list str))) -> bool
+    (cond
+      ((null pat) t)
+      ((null hay) nil)
+      ((equal (car hay) (car pat)) (lines-prefix-eq (cdr hay) (cdr pat)))
+      (t nil)))
+
+  ;; Drop k items from a string list.
+  (def- drop-lines ((xs (list str)) (k i64)) -> (list str)
+    (if (or (null xs) (fx<= k 0)) xs (drop-lines (cdr xs) (fx- k 1))))
+
+  ;; Push items of xs onto acc in reverse order.
+  (def- push-lines-rev ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (push-lines-rev (cdr xs) (cons (car xs) acc))))
+
+  ;; Find exact match for pat in hay starting at current line offset, copying skipped lines to out-rev.
+  (def- apply-one-hunk ((hay (list str)) (pat (list str)) (repl (list str)) (pat-len i64)
+                        (offset i64) (hidx i64) (out-rev (list str)))
+      -> (res/Result (tuple (list str) (list str) i64) str)
+    (cond
+      ((lines-prefix-eq hay pat)
+       (res/Ok (vec (drop-lines hay pat-len) (push-lines-rev repl out-rev) (fx+ offset pat-len))))
+      ((null hay)
+       (res/Err (cat "hunk #" (number-to-string hidx) " context mismatch near line "
+                     (number-to-string offset))))
+      (t (apply-one-hunk (cdr hay) pat repl pat-len (fx+ offset 1) hidx (cons (car hay) out-rev)))))
+
+  ;; Apply all hunks strictly in sequence against remaining original lines.
+  (def- apply-hunks-loop ((rem (list str)) (hunks (list PatchHunk)) (offset i64)
+                          (hidx i64) (out-rev (list str))) -> (res/Result (list str) str)
+    (if (null hunks)
+      (res/Ok (reverse (push-lines-rev rem out-rev)))
+      (let* ((hk (car hunks))
+             (olds (patchhunk-old-lines hk))
+             (news (patchhunk-new-lines hk)))
+        (if (null olds)
+          (res/Err (cat "hunk #" (number-to-string hidx) " has empty context at line "
+                        (number-to-string offset)))
+          (match (apply-one-hunk rem olds news (length olds) offset hidx out-rev)
+            ((res/Err e) (res/Err e))
+            ((res/Ok tup)
+             (apply-hunks-loop (at tup 0) (cdr hunks) (at tup 2) (fx+ hidx 1) (at tup 1))))))))
+
+  ;; Apply update hunks strictly by exact context match; fails closed with zero partial corruption.
+  (def apply-update-hunks ((orig str) (hunks (list PatchHunk))) -> (res/Result str str)
+    (if (null hunks)
+      (res/Err "update has zero hunks")
+      (let ((pr (split-file-lines orig)))
+        (match (apply-hunks-loop (car pr) hunks 1 0 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok out-lines) (res/Ok (join-file-lines out-lines (cdr pr))))))))
+
+  ;; Apply a batch of PatchOps atomically against a virtual file map (all-or-nothing).
+  (def- dry-run-loop ((files (map str str)) (ops (list PatchOp)) (idx i64)
+                      (na i64) (nu i64) (nd i64)) -> (res/Result PatchBatchResult str)
+    (if (null ops)
+      (res/Ok (make-patchbatchresult files (fx+ (fx+ na nu) nd) na nu nd))
+      (match (car ops)
+        ((PatchAdd p content)
+         (match (validate-patch-path p)
+           ((res/Err e) (res/Err (cat "op #" (number-to-string idx) ": " e)))
+           ((res/Ok vp)
+            (if (map-has files vp)
+              (res/Err (cat "op #" (number-to-string idx) " add target already exists: " vp))
+              (dry-run-loop (map-put files vp content) (cdr ops) (fx+ idx 1) (fx+ na 1) nu nd)))))
+        ((PatchUpdate p hunks)
+         (match (validate-patch-path p)
+           ((res/Err e) (res/Err (cat "op #" (number-to-string idx) ": " e)))
+           ((res/Ok vp)
+            (let ((cur (map-get files vp)))
+              (if (or (null cur) (not (map-has files vp)))
+                (res/Err (cat "op #" (number-to-string idx) " update target missing: " vp))
+                (match (apply-update-hunks cur hunks)
+                  ((res/Err e)
+                   (res/Err (cat "op #" (number-to-string idx) " update " vp ": " e)))
+                  ((res/Ok next-content)
+                   (dry-run-loop (map-put files vp next-content) (cdr ops) (fx+ idx 1)
+                                 na (fx+ nu 1) nd))))))))
+        ((PatchDelete p)
+         (match (validate-patch-path p)
+           ((res/Err e) (res/Err (cat "op #" (number-to-string idx) ": " e)))
+           ((res/Ok vp)
+            (if (not (map-has files vp))
+              (res/Err (cat "op #" (number-to-string idx) " delete target missing: " vp))
+              (dry-run-loop (map-del files vp) (cdr ops) (fx+ idx 1) na nu (fx+ nd 1)))))))))
+
+  ;; Atomically validate and simulate all patch ops against a virtual (map str str) file table.
+  (def dry-run-patch-batch ((files (map str str)) (ops (list PatchOp)))
+      -> (res/Result PatchBatchResult str)
+    (if (null ops)
+      (res/Err "empty patch batch")
+      (dry-run-loop files ops 0 0 0 0)))
+
+  ;; Lowercase hex nibble byte (0..15 -> '0'..'f').
+  (def- hex-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Append 8 hex characters for a 32-bit unsigned value into !strbuf.
+  (def- push-u32-hex ((v i64) (shift i64) (sb !strbuf)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (let ((nib (fxand (fxshr v shift) 15)))
+        (push-u32-hex v (fx- shift 4) (strbuf-push-byte! sb (hex-byte nib))))))
+
+  ;; Exact 64-bit FNV-1a loop split into 32-bit (hi, lo) halves to prevent fixnum overflow.
+  (def- fnv64-loop ((s str) (i i64) (n i64) (hi i64) (lo i64)) -> str
+    (if (fx>= i n)
+      (let* (((s1 !strbuf) (push-u32-hex hi 28 (strbuf-new 16)))
+             ((s2 !strbuf) (push-u32-hex lo 28 s1)))
+        (strbuf-to-str s2))
+      (let* ((v (fxxor lo (byte s i)))
+             (prod-lo (fx* v 435))
+             (carry (fxshr prod-lo 32))
+             (nlo (fxand prod-lo 4294967295))
+             (term-hi (fx+ (fx+ (fx* hi 435) (fxshl (fxand v 16777215) 8)) carry))
+             (nhi (fxand term-hi 4294967295)))
+        (fnv64-loop s (fx+ i 1) n nhi nlo))))
+
+  ;; Compute deterministic 64-bit FNV-1a content fingerprint as 16 lowercase hex chars.
+  (def fnv64-hex ((s str)) -> str
+    (fnv64-loop s 0 (len s) 3421674724 2216829733))
+
+  ;; Return an empty FreshnessMap tracking read file fingerprints.
+  (def freshness-empty () -> (map str str) (map))
+
+  ;; Record the FNV-1a fingerprint of a freshly read file in fm.
+  (def record-file-read ((fm (map str str)) (path str) (content str)) -> (map str str)
+    (map-put fm path (fnv64-hex content)))
+
+  ;; Check whether current-content matches the last recorded read fingerprint ('ok/'stale/'unread).
+  (def check-file-freshness ((fm (map str str)) (path str) (current-content str)) -> sym
+    (if (not (map-has fm path))
+      'unread
+      (let ((prev (map-get fm path)))
+        (if (and (not (null prev)) (equal prev (fnv64-hex current-content)))
+          'ok
+          'stale))))
+
+  ;; Return normalized language family symbol for syntax balance checking.
+  (def- diag-lang ((path str)) -> sym
+    (let* ((n (len path))
+           (dot (let ((k (fx- n 1))) (find-last-dot path k))))
+      (if (fx< dot 0)
+        'unknown
+        (let ((ext (string-downcase (sub path dot n))))
+          (cond
+            ((or (equal ext ".aln") (equal ext ".als")) 'aln)
+            ((equal ext ".py") 'py)
+            ((or (equal ext ".kt") (equal ext ".java")) 'kt)
+            ((or (equal ext ".ts") (equal ext ".tsx") (equal ext ".js") (equal ext ".jsx")) 'js)
+            ((equal ext ".go") 'go)
+            ((equal ext ".rs") 'rs)
+            ((or (equal ext ".c") (equal ext ".h")) 'c)
+            (t 'unknown))))))
+
+  ;; Find last '.' index not preceding a '/'.
+  (def- find-last-dot ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) -1)
+      ((fx= (byte s i) 46) i)
+      (t (find-last-dot s (fx- i 1)))))
+
+  ;; Return matching closing byte for an opening delimiter.
+  (def- matching-close ((op i64)) -> i64
+    (cond ((fx= op 40) 41) ((fx= op 123) 125) ((fx= op 91) 93) (t 0)))
+
+  ;; True when ch is an opening delimiter (, {, [.
+  (def- open-delim-p ((b i64)) -> bool
+    (or (fx= b 40) (fx= b 123) (fx= b 91)))
+
+  ;; True when ch is a closing delimiter ), }, ].
+  (def- close-delim-p ((b i64)) -> bool
+    (or (fx= b 41) (fx= b 125) (fx= b 93)))
+
+  ;; Single-character delimiter name.
+  (def- delim-name ((b i64)) -> str
+    (cond ((fx= b 40) "(") ((fx= b 41) ")") ((fx= b 123) "{") ((fx= b 125) "}")
+          ((fx= b 91) "[") ((fx= b 93) "]") (t "?")))
+
+  ;; True when single quote at i looks like a Rust lifetime or Alien quoted symbol.
+  (def- non-char-quote-p ((lang sym) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((eq lang 'aln) t)
+      ((eq lang 'rs)
+       (if (fx>= (fx+ i 2) n)
+         nil
+         (not (or (fx= (byte s (fx+ i 2)) 39) (fx= (byte s (fx+ i 1)) 92)))))
+      (t nil)))
+
+  ;; True when lang supports raw backtick strings.
+  (def- backtick-str-lang-p ((lang sym)) -> bool
+    (or (eq lang 'js) (eq lang 'go)))
+
+  ;; True when lang supports C-style line/block comments.
+  (def- c-comment-lang-p ((lang sym)) -> bool
+    (or (eq lang 'kt) (eq lang 'js) (eq lang 'go) (eq lang 'rs) (eq lang 'c)))
+
+  ;; Skip to next newline and update (idx, line, col).
+  (def- skip-line-comment ((s str) (i i64) (n i64) (line i64)) -> (tuple i64 i64 i64)
+    (let ((nl (string-find s "\n" i)))
+      (if (fx< nl 0) (vec n line 1) (vec (fx+ nl 1) (fx+ line 1) 1))))
+
+  ;; Skip block comment /* ... */ tracking newlines and nesting depth for kt/rs.
+  (def- skip-block-comment ((s str) (i i64) (n i64) (line i64) (col i64)
+                            (depth i64) (nest bool)) -> (tuple i64 i64 i64 bool)
+    (cond
+      ((fx>= i n) (vec i line col nil))
+      ((and (fx= (byte s i) 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+       (if (fx<= depth 1)
+         (vec (fx+ i 2) line (fx+ col 2) t)
+         (skip-block-comment s (fx+ i 2) n line (fx+ col 2) (fx- depth 1) nest)))
+      ((and nest (fx= (byte s i) 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+       (skip-block-comment s (fx+ i 2) n line (fx+ col 2) (fx+ depth 1) nest))
+      ((fx= (byte s i) 10)
+       (skip-block-comment s (fx+ i 1) n (fx+ line 1) 1 depth nest))
+      (t (skip-block-comment s (fx+ i 1) n line (fx+ col 1) depth nest))))
+
+  ;; Skip triple-quoted string (""") tracking newlines; returns (next-i line col ok).
+  (def- skip-triple-str ((s str) (i i64) (n i64) (line i64) (col i64)) -> (tuple i64 i64 i64 bool)
+    (cond
+      ((fx>= i n) (vec i line col nil))
+      ((and (fx= (byte s i) 34) (fx< (fx+ i 2) n)
+            (fx= (byte s (fx+ i 1)) 34) (fx= (byte s (fx+ i 2)) 34))
+       (vec (fx+ i 3) line (fx+ col 3) t))
+      ((fx= (byte s i) 10) (skip-triple-str s (fx+ i 1) n (fx+ line 1) 1))
+      (t (skip-triple-str s (fx+ i 1) n line (fx+ col 1)))))
+
+  ;; Return true when position i begins a triple double-quote for py or kt.
+  (def- triple-quote-at-p ((lang sym) (s str) (i i64) (n i64)) -> bool
+    (and (or (eq lang 'py) (eq lang 'kt))
+         (fx< (fx+ i 2) n)
+         (fx= (byte s (fx+ i 1)) 34)
+         (fx= (byte s (fx+ i 2)) 34)))
+
+  ;; Skip quoted string until matching unescaped quote byte; returns (next-i line col ok).
+  (def- skip-quoted-str ((s str) (i i64) (n i64) (quote i64) (allow-esc bool)
+                         (line i64) (col i64)) -> (tuple i64 i64 i64 bool)
+    (cond
+      ((fx>= i n) (vec i line col nil))
+      ((and allow-esc (fx= (byte s i) 92) (fx< (fx+ i 1) n))
+       (if (fx= (byte s (fx+ i 1)) 10)
+         (skip-quoted-str s (fx+ i 2) n quote allow-esc (fx+ line 1) 1)
+         (skip-quoted-str s (fx+ i 2) n quote allow-esc line (fx+ col 2))))
+      ((fx= (byte s i) quote) (vec (fx+ i 1) line (fx+ col 1) t))
+      ((fx= (byte s i) 10) (skip-quoted-str s (fx+ i 1) n quote allow-esc (fx+ line 1) 1))
+      (t (skip-quoted-str s (fx+ i 1) n quote allow-esc line (fx+ col 1)))))
+
+  ;; Convert unclosed delimiter stack entries into DiagIssue records.
+  (def- flush-unclosed ((stk (list (tuple i64 i64 i64))) (issues (list DiagIssue)))
+      -> (list DiagIssue)
+    (if (null stk)
+      (reverse issues)
+      (let* ((top (car stk))
+             (iss (make-diagissue (at top 1) (at top 2) "unclosed"
+                                  (cat "unclosed '" (delim-name (at top 0)) "'"))))
+        (flush-unclosed (cdr stk) (cons iss issues)))))
+
+  ;; Single-pass syntax balance scanner skipping strings and comments cleanly.
+  (def- scan-diag ((lang sym) (s str) (i i64) (n i64) (line i64) (col i64)
+                   (stk (list (tuple i64 i64 i64))) (issues (list DiagIssue))) -> (list DiagIssue)
+    (if (fx>= i n)
+      (flush-unclosed stk issues)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (scan-diag lang s (fx+ i 1) n (fx+ line 1) 1 stk issues))
+          ((or (and (eq lang 'aln) (fx= b 59)) (and (eq lang 'py) (fx= b 35)))
+           (let ((t3 (skip-line-comment s (fx+ i 1) n line)))
+             (scan-diag lang s (at t3 0) n (at t3 1) (at t3 2) stk issues)))
+          ((and (c-comment-lang-p lang) (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+           (let ((t3 (skip-line-comment s (fx+ i 2) n line)))
+             (scan-diag lang s (at t3 0) n (at t3 1) (at t3 2) stk issues)))
+          ((and (c-comment-lang-p lang) (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (let ((t4 (skip-block-comment s (fx+ i 2) n line (fx+ col 2) 1
+                                         (or (eq lang 'kt) (eq lang 'rs)))))
+             (if (at t4 3)
+               (scan-diag lang s (at t4 0) n (at t4 1) (at t4 2) stk issues)
+               (flush-unclosed stk (cons (make-diagissue line col "unclosed-comment" "unclosed '/*'") issues)))))
+          ((fx= b 34)
+           (let ((t4 (if (triple-quote-at-p lang s i n)
+                       (skip-triple-str s (fx+ i 3) n line (fx+ col 3))
+                       (skip-quoted-str s (fx+ i 1) n 34 t line (fx+ col 1)))))
+             (if (at t4 3)
+               (scan-diag lang s (at t4 0) n (at t4 1) (at t4 2) stk issues)
+               (flush-unclosed stk (cons (make-diagissue line col "unclosed-quote" "unclosed '\"'") issues)))))
+          ((and (fx= b 96) (backtick-str-lang-p lang))
+           (let ((t4 (skip-quoted-str s (fx+ i 1) n 96 nil line (fx+ col 1))))
+             (if (at t4 3)
+               (scan-diag lang s (at t4 0) n (at t4 1) (at t4 2) stk issues)
+               (flush-unclosed stk (cons (make-diagissue line col "unclosed-quote" "unclosed '`'") issues)))))
+          ((and (fx= b 39) (not (non-char-quote-p lang s i n)))
+           (let ((t4 (skip-quoted-str s (fx+ i 1) n 39 t line (fx+ col 1))))
+             (if (at t4 3)
+               (scan-diag lang s (at t4 0) n (at t4 1) (at t4 2) stk issues)
+               (flush-unclosed stk (cons (make-diagissue line col "unclosed-quote" "unclosed '''") issues)))))
+          ((open-delim-p b)
+           (scan-diag lang s (fx+ i 1) n line (fx+ col 1) (cons (vec b line col) stk) issues))
+          ((close-delim-p b)
+           (if (null stk)
+             (scan-diag lang s (fx+ i 1) n line (fx+ col 1) stk
+                        (cons (make-diagissue line col "unmatched"
+                                              (cat "unexpected '" (delim-name b) "'")) issues))
+             (let ((top (car stk)))
+               (if (fx= (matching-close (at top 0)) b)
+                 (scan-diag lang s (fx+ i 1) n line (fx+ col 1) (cdr stk) issues)
+                 (scan-diag lang s (fx+ i 1) n line (fx+ col 1) (cdr stk)
+                            (cons (make-diagissue line col "mismatch"
+                                                  (cat "expected '" (delim-name (matching-close (at top 0)))
+                                                       "' for '" (delim-name (at top 0))
+                                                       "' at L" (number-to-string (at top 1))
+                                                       ", got '" (delim-name b) "'")) issues))))))
+          (t (scan-diag lang s (fx+ i 1) n line (fx+ col 1) stk issues))))))
+
+  ;; Append formatted diagnostic issue lines into !strbuf up to max-diag-issues.
+  (def- fmt-issues-loop ((xs (list DiagIssue)) (shown i64) (sb !strbuf)) -> str
+    (if (or (null xs) (fx>= shown (max-diag-issues)))
+      (strbuf-to-str sb)
+      (let* ((it (car xs))
+             (ln (cat "  L" (number-to-string (diagissue-line it))
+                      ":" (number-to-string (diagissue-col it))
+                      " " (diagissue-kind it) ": " (diagissue-msg it) "\n")))
+        (fmt-issues-loop (cdr xs) (fx+ shown 1) (strbuf-push-str! sb ln)))))
+
+  ;; Return compact syntax balance diagnostics summary for supported languages, or "" if clean.
+  (def format-edit-diagnostics ((path str) (content str)) -> str
+    (let ((lang (diag-lang path)))
+      (if (or (eq lang 'unknown) (fx= (len content) 0))
+        ""
+        (let ((issues (scan-diag lang content 0 (len content) 1 1 nil nil)))
+          (if (null issues)
+            ""
+            (let* ((hdr (cat "diagnostics " path ": " (number-to-string (length issues)) " issue(s)\n"))
+                   ((sb !strbuf) (strbuf-push-str! (strbuf-new 256) hdr)))
+              (fmt-issues-loop issues 0 sb))))))))

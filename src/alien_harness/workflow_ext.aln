@@ -1,0 +1,546 @@
+;;; src/alien_harness/workflow_ext.aln -- Pure workflow extensions: branchable tree-session DAG,
+;;; declarative recipes (single-pass var expansion), @file/@dir ref parser, path-triggered
+;;; microagent matcher, todo checklist tracker, architect/editor pair resolver, and trajectory scorer.
+;;; Verifies cleanly with --strict-types --caps none.
+
+(module alien_harness.workflow_ext
+  (export
+    TreeNode make-treenode treenode-id treenode-parent-id treenode-label treenode-role
+    tree-add-node tree-path-to-root tree-children tree-format-summary
+    RecipeSpec make-recipespec recipespec-name recipespec-description
+    recipespec-vars recipespec-prompt
+    parse-recipe-spec validate-recipe-vars expand-recipe-vars
+    extract-at-refs
+    MicroRule make-microrule microrule-name microrule-glob microrule-body
+    match-micro-rules
+    TodoItem make-todoitem todoitem-id todoitem-text todoitem-status
+    todo-upsert todo-format-board
+    resolve-role-model-pair
+    TrajectoryStep make-trajectorystep trajectorystep-turn trajectorystep-tool
+    trajectorystep-ok trajectorystep-in-tok trajectorystep-out-tok trajectorystep-cache-hit
+    TrajectoryScore make-trajectoryscore trajectoryscore-steps trajectoryscore-ok-steps
+    trajectoryscore-err-steps trajectoryscore-total-in trajectoryscore-total-out
+    trajectoryscore-total-cache-hit trajectoryscore-completion-bps trajectoryscore-error-bps
+    trajectoryscore-cache-hit-bps trajectoryscore-efficiency-bps
+    score-trajectory)
+
+  (import result :as res)
+
+  ;; Node in a branchable conversation session DAG.
+  (struct TreeNode
+    (id str)
+    (parent-id str)
+    (label str)
+    (role str))
+
+  ;; Parsed declarative workflow recipe specification.
+  (struct RecipeSpec
+    (name str)
+    (description str)
+    (vars (list str))
+    (prompt str))
+
+  ;; Path-triggered microagent instruction rule.
+  (struct MicroRule
+    (name str)
+    (glob str)
+    (body str))
+
+  ;; Task progress checklist item (status: 'pending, 'in_progress, 'done, 'blocked).
+  (struct TodoItem
+    (id str)
+    (text str)
+    (status sym))
+
+  ;; Single trajectory step record for deterministic offline evaluation scoring.
+  (struct TrajectoryStep
+    (turn i64)
+    (tool str)
+    (ok bool)
+    (in-tok i64)
+    (out-tok i64)
+    (cache-hit i64))
+
+  ;; Deterministic basis-point evaluation summary computed over a trajectory.
+  (struct TrajectoryScore
+    (steps i64)
+    (ok-steps i64)
+    (err-steps i64)
+    (total-in i64)
+    (total-out i64)
+    (total-cache-hit i64)
+    (completion-bps i64)
+    (error-bps i64)
+    (cache-hit-bps i64)
+    (efficiency-bps i64))
+
+  ;; Scan forward past leading ASCII spaces/tabs/CR.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (or (fx= (byte s i) 32) (fx= (byte s i) 9) (fx= (byte s i) 13)))
+      (trim-lo s (fx+ i 1) n)
+      i))
+
+  ;; Scan backward past trailing ASCII spaces/tabs/CR.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo)
+             (let ((b (byte s (fx- hi 1))))
+               (or (fx= b 32) (fx= b 9) (fx= b 13))))
+      (trim-hi s lo (fx- hi 1))
+      hi))
+
+  ;; Trim leading and trailing ASCII spaces, tabs, and CR bytes.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; True when str is already present in xs.
+  (def- str-member-p ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (str-member-p x (cdr xs)))))
+
+  ;; Compare two strings byte-by-byte starting at index i.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when string a sorts strictly before b in ascending ASCII byte order.
+  (def- str-lt-p ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Split text on LF (byte 10) into raw lines preserving empty lines.
+  (def- split-lines-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s start n) acc)))
+      ((fx= (byte s i) 10)
+       (split-lines-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
+      (t (split-lines-loop s (fx+ i 1) n start acc))))
+
+  ;; Split string on LF into lines.
+  (def- split-lines ((s str)) -> (list str)
+    (if (fx= (len s) 0) nil (split-lines-loop s 0 (len s) 0 nil)))
+
+  ;; Lookup value for exact key match in a (list (pair str str)) alist.
+  (def- assoc-str ((key str) (bindings (list (pair str str)))) -> (res/Result str bool)
+    (cond
+      ((null bindings) (res/Err nil))
+      ((equal (car (car bindings)) key) (res/Ok (cdr (car bindings))))
+      (t (assoc-str key (cdr bindings)))))
+
+  ;; Lookup TreeNode by exact id in nodes, returning Err if absent.
+  (def- tree-find ((nodes (list TreeNode)) (id str)) -> (res/Result TreeNode bool)
+    (cond
+      ((null nodes) (res/Err nil))
+      ((equal (treenode-id (car nodes)) id) (res/Ok (car nodes)))
+      (t (tree-find (cdr nodes) id))))
+
+  ;; Validate and append a node to the session DAG (rejects empty/dup id, self-loop, missing parent).
+  (def tree-add-node ((nodes (list TreeNode)) (node TreeNode)) -> (res/Result (list TreeNode) str)
+    (let ((nid (trim-ws (treenode-id node)))
+          (pid (trim-ws (treenode-parent-id node))))
+      (cond
+        ((fx= (len nid) 0) (res/Err "node id must not be empty"))
+        ((and (fx> (len pid) 0) (equal nid pid)) (res/Err "node cannot be its own parent"))
+        ((match (tree-find nodes nid) ((res/Ok _) t) ((res/Err _) nil))
+         (res/Err (cat "duplicate node id: " nid)))
+        ((and (fx> (len pid) 0)
+              (match (tree-find nodes pid) ((res/Ok _) nil) ((res/Err _) t)))
+         (res/Err (cat "missing parent node: " pid)))
+        (t (res/Ok (append nodes (list (make-treenode nid pid (treenode-label node) (treenode-role node)))))))))
+
+  ;; Walk parent pointers toward root with visited-set and step-count cycle guards.
+  (def- tree-path-loop ((nodes (list TreeNode)) (cur-id str) (visited (list str))
+                        (steps-left i64) (acc (list TreeNode))) -> (res/Result (list TreeNode) str)
+    (cond
+      ((fx<= steps-left 0) (res/Err "cycle detected in session tree"))
+      ((str-member-p cur-id visited) (res/Err (cat "cycle detected at node: " cur-id)))
+      (t
+       (match (tree-find nodes cur-id)
+         ((res/Err _) (res/Err (cat "missing node: " cur-id)))
+         ((res/Ok nd)
+          (let ((pid (treenode-parent-id nd))
+                (acc2 (cons nd acc)))
+            (if (fx= (len pid) 0)
+              (res/Ok acc2)
+              (tree-path-loop nodes pid (cons cur-id visited) (fx- steps-left 1) acc2))))))))
+
+  ;; Return root-to-leaf path for node-id, failing safely on missing nodes or cycles.
+  (def tree-path-to-root ((nodes (list TreeNode)) (node-id str)) -> (res/Result (list TreeNode) str)
+    (let ((tid (trim-ws node-id)))
+      (if (fx= (len tid) 0)
+        (res/Err "node id must not be empty")
+        (tree-path-loop nodes tid nil (fx+ (len nodes) 1) nil))))
+
+  ;; Collect direct children matching parent-id preserving insertion order.
+  (def- tree-children-loop ((nodes (list TreeNode)) (pid str) (acc (list TreeNode))) -> (list TreeNode)
+    (if (null nodes)
+      (reverse acc)
+      (let ((nd (car nodes)))
+        (if (equal (treenode-parent-id nd) pid)
+          (tree-children-loop (cdr nodes) pid (cons nd acc))
+          (tree-children-loop (cdr nodes) pid acc)))))
+
+  ;; Return all direct child nodes of parent-id (use "" to list root nodes).
+  (def tree-children ((nodes (list TreeNode)) (parent-id str)) -> (list TreeNode)
+    (tree-children-loop nodes parent-id nil))
+
+  ;; Render a subtree recursively into sb with visited-set and depth cap guards.
+  (def- tree-fmt-kids ((all (list TreeNode)) (kids (list TreeNode)) (prefix str)
+                       (active-id str) (visited (list str)) (depth i64) (sb !strbuf)) -> !strbuf
+    (if (or (null kids) (fx<= depth 0))
+      sb
+      (let* ((nd (car kids))
+             (nid (treenode-id nd))
+             (is-last (null (cdr kids)))
+             (branch (if is-last "`-- " "|-- "))
+             (mark (if (equal nid active-id) " *" ""))
+             (line (cat prefix branch nid " [" (treenode-role nd) "] " (treenode-label nd) mark "\n"))
+             ((sb1 !strbuf) (strbuf-push-str! sb line))
+             ((sb2 !strbuf) (if (str-member-p nid visited)
+                              (strbuf-push-str! sb1 (cat prefix (if is-last "    " "|   ") "[cycle]\n"))
+                              (let ((sub-prefix (cat prefix (if is-last "    " "|   "))))
+                                (tree-fmt-kids all (tree-children all nid) sub-prefix
+                                               active-id (cons nid visited) (fx- depth 1) sb1)))))
+        (tree-fmt-kids all (cdr kids) prefix active-id visited depth sb2))))
+
+  ;; Format an ASCII /tree summary marking active-id with "*".
+  (def tree-format-summary ((nodes (list TreeNode)) (active-id str)) -> str
+    (let ((roots (tree-children nodes "")))
+      (cond
+        ((null nodes) "(empty tree)")
+        ((null roots) "(no root nodes)")
+        (t (strbuf-to-str (tree-fmt-kids nodes roots "" active-id nil 64 (strbuf-new 256)))))))
+
+  ;; Split a comma- or whitespace-separated vars list into unique non-empty names.
+  (def- parse-vars-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (let ((tok (trim-ws (sub s start n))))
+        (reverse (if (and (fx> (len tok) 0) (not (str-member-p tok acc))) (cons tok acc) acc)))
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 13))
+          (let* ((tok (trim-ws (sub s start i)))
+                 (acc2 (if (and (fx> (len tok) 0) (not (str-member-p tok acc))) (cons tok acc) acc)))
+            (parse-vars-loop s (fx+ i 1) n (fx+ i 1) acc2))
+          (parse-vars-loop s (fx+ i 1) n start acc)))))
+
+  ;; Parse recipe header lines and prompt: body into a RecipeSpec.
+  (def- parse-recipe-loop ((lines (list str)) (name str) (desc str) (vars (list str))) -> (res/Result RecipeSpec str)
+    (if (null lines)
+      (res/Err "recipe missing prompt: section")
+      (let* ((raw-line (car lines))
+             (line (trim-ws raw-line))
+             (rest (cdr lines)))
+        (cond
+          ((or (fx= (len line) 0) (fx= (byte line 0) 35))
+           (parse-recipe-loop rest name desc vars))
+          ((string-eq-at line 0 "prompt:")
+           (let* ((inline (trim-ws (sub line 7 (len line))))
+                  (tail (string-join rest "\n"))
+                  (body (cond
+                          ((and (fx> (len inline) 0) (fx> (len tail) 0)) (cat inline "\n" tail))
+                          ((fx> (len inline) 0) inline)
+                          (t (trim-ws tail)))))
+             (if (fx= (len (trim-ws body)) 0)
+               (res/Err "recipe prompt body must not be empty")
+               (res/Ok (make-recipespec name desc vars body)))))
+          ((string-eq-at line 0 "vars:")
+           (let ((vs (parse-vars-loop (sub line 5 (len line)) 0 (fx- (len line) 5) 0 vars)))
+             (parse-recipe-loop rest name desc vs)))
+          (t
+           (let ((eqp (string-find line "=" 0)))
+             (if (fx<= eqp 0)
+               (res/Err (cat "invalid recipe header line: " line))
+               (let ((k (string-downcase (trim-ws (sub line 0 eqp))))
+                     (v (trim-ws (sub line (fx+ eqp 1) (len line)))))
+                 (cond
+                   ((equal k "name") (parse-recipe-loop rest v desc vars))
+                   ((equal k "description") (parse-recipe-loop rest name v vars))
+                   ((equal k "vars")
+                    (let ((vs (parse-vars-loop v 0 (len v) 0 vars)))
+                      (parse-recipe-loop rest name desc vs)))
+                   (t (parse-recipe-loop rest name desc vars)))))))))))
+
+  ;; Parse a simple key=val / vars: / prompt: recipe specification string.
+  (def parse-recipe-spec ((raw str)) -> (res/Result RecipeSpec str)
+    (let ((lines (split-lines raw)))
+      (if (null lines)
+        (res/Err "empty recipe spec")
+        (parse-recipe-loop lines "" "" nil))))
+
+  ;; Verify all required vars are bound to non-empty values.
+  (def- check-vars-loop ((req (list str)) (bindings (list (pair str str)))) -> (res/Result bool str)
+    (if (null req)
+      (res/Ok t)
+      (let ((k (car req)))
+        (match (assoc-str k bindings)
+          ((res/Err _) (res/Err (cat "missing required recipe var: " k)))
+          ((res/Ok v)
+           (if (fx= (len (trim-ws v)) 0)
+             (res/Err (cat "empty required recipe var: " k))
+             (check-vars-loop (cdr req) bindings)))))))
+
+  ;; Fail closed when any required recipe variable is missing or empty.
+  (def validate-recipe-vars ((spec RecipeSpec) (bindings (list (pair str str)))) -> (res/Result bool str)
+    (check-vars-loop (recipespec-vars spec) bindings))
+
+  ;; Scan tpl once substituting {{var}} without re-scanning substituted text.
+  (def- expand-vars-loop ((tpl str) (i i64) (n i64) (bindings (list (pair str str))) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((and (fx< (fx+ i 1) n) (fx= (byte tpl i) 123) (fx= (byte tpl (fx+ i 1)) 123))
+       (let ((close (string-find tpl "}}" (fx+ i 2))))
+         (if (fx< close 0)
+           (expand-vars-loop tpl (fx+ i 2) n bindings (strbuf-push-str! sb "{{"))
+           (let* ((k (trim-ws (sub tpl (fx+ i 2) close)))
+                  ((sb1 !strbuf) (match (assoc-str k bindings)
+                                   ((res/Ok v) (strbuf-push-str! sb v))
+                                   ((res/Err _) (strbuf-push-str! sb (sub tpl i (fx+ close 2)))))))
+             (expand-vars-loop tpl (fx+ close 2) n bindings sb1)))))
+      (t
+       (expand-vars-loop tpl (fx+ i 1) n bindings (strbuf-push-byte! sb (byte tpl i))))))
+
+  ;; Expand {{var}} placeholders in a single pass with zero recursive expansion.
+  (def expand-recipe-vars ((tpl str) (bindings (list (pair str str)))) -> str
+    (expand-vars-loop tpl 0 (len tpl) bindings (strbuf-new (fx+ (len tpl) 32))))
+
+  ;; True when byte b may immediately precede a standalone @ref token (excludes emails and URLs).
+  (def- at-boundary-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
+        (fx= b 40) (fx= b 91) (fx= b 123) (fx= b 44)
+        (fx= b 59) (fx= b 34) (fx= b 39) (fx= b 96)))
+
+  ;; True when byte b is allowed inside an @path/to/file token (incl. ':'/'\\' so URLs/escapes fail closed).
+  (def- at-token-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 46) (fx= b 95) (fx= b 47) (fx= b 45)
+        (fx= b 58) (fx= b 92)))
+
+  ;; Scan end index of @ref token characters starting after '@'.
+  (def- scan-at-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (at-token-byte-p (byte s i)))
+      (scan-at-end s (fx+ i 1) n)
+      i))
+
+  ;; Strip trailing sentence punctuation ('.', ',', ':') from candidate @ref token.
+  (def- strip-at-trail ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo)
+             (let ((b (byte s (fx- hi 1)))) (or (fx= b 46) (fx= b 44) (fx= b 58))))
+      (strip-at-trail s lo (fx- hi 1))
+      hi))
+
+  ;; True when path contains a ".." traversal segment.
+  (def- has-dotdot-seg-loop ((s str) (i i64) (n i64) (start i64)) -> bool
+    (cond
+      ((fx>= i n) (equal (sub s start n) ".."))
+      ((fx= (byte s i) 47)
+       (if (equal (sub s start i) "..")
+         t
+         (has-dotdot-seg-loop s (fx+ i 1) n (fx+ i 1))))
+      (t (has-dotdot-seg-loop s (fx+ i 1) n start))))
+
+  ;; True when candidate @ref is a safe relative path (no absolute prefix, "..", or URL scheme).
+  (def- safe-at-ref-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (and (fx> n 0)
+           (not (equal tok "."))
+           (not (fx= (byte tok 0) 47))
+           (fx< (string-find tok "://" 0) 0)
+           (fx< (string-find tok "\\" 0) 0)
+           (not (has-dotdot-seg-loop tok 0 n 0)))))
+
+  ;; Scan text extracting unique valid @file / @dir references up to max-refs.
+  (def- extract-at-loop ((s str) (i i64) (n i64) (max-refs i64) (count i64) (acc (list str))) -> (list str)
+    (cond
+      ((or (fx>= i n) (fx>= count max-refs)) (reverse acc))
+      ((and (fx= (byte s i) 64)
+            (or (fx= i 0) (at-boundary-p (byte s (fx- i 1)))))
+       (let* ((raw-end (scan-at-end s (fx+ i 1) n))
+              (end (strip-at-trail s (fx+ i 1) raw-end))
+              (tok (sub s (fx+ i 1) end)))
+         (if (and (safe-at-ref-p tok) (not (str-member-p tok acc)))
+           (extract-at-loop s raw-end n max-refs (fx+ count 1) (cons tok acc))
+           (extract-at-loop s (if (fx> raw-end i) raw-end (fx+ i 1)) n max-refs count acc))))
+      (t (extract-at-loop s (fx+ i 1) n max-refs count acc))))
+
+  ;; Extract unique safe relative @file/@dir refs (skips emails/URLs, rejects ".." and leading "/").
+  (def extract-at-refs ((text str) (max-refs i64)) -> (list str)
+    (if (fx<= max-refs 0)
+      nil
+      (extract-at-loop text 0 (len text) max-refs 0 nil)))
+
+  ;; Match pattern pat[pi..pn) against path s[si..sn) supporting '*', '**', and '?' without blowup.
+  (def- glob-match-loop ((pat str) (pn i64) (s str) (sn i64) (pi i64) (si i64)
+                         (star-pi i64) (star-si i64) (dstar-pi i64) (dstar-si i64)) -> bool
+    (cond
+      ((and (fx>= pi pn) (fx>= si sn)) t)
+      ((and (fx< (fx+ pi 1) pn) (fx= (byte pat pi) 42) (fx= (byte pat (fx+ pi 1)) 42))
+       (glob-match-loop pat pn s sn (fx+ pi 2) si -1 -1 (fx+ pi 2) si))
+      ((and (fx< pi pn) (fx= (byte pat pi) 42))
+       (glob-match-loop pat pn s sn (fx+ pi 1) si (fx+ pi 1) si dstar-pi dstar-si))
+      ((and (fx< pi pn) (fx< si sn)
+            (or (fx= (byte pat pi) (byte s si))
+                (and (fx= (byte pat pi) 63) (not (fx= (byte s si) 47)))))
+       (glob-match-loop pat pn s sn (fx+ pi 1) (fx+ si 1) star-pi star-si dstar-pi dstar-si))
+      ((and (fx>= star-pi 0) (fx< star-si sn) (not (fx= (byte s star-si) 47)))
+       (glob-match-loop pat pn s sn star-pi (fx+ star-si 1) star-pi (fx+ star-si 1) dstar-pi dstar-si))
+      ((and (fx>= dstar-pi 0) (fx< dstar-si sn))
+       (glob-match-loop pat pn s sn dstar-pi (fx+ dstar-si 1) -1 -1 dstar-pi (fx+ dstar-si 1)))
+      (t nil)))
+
+  ;; True when path matches glob ('*' single segment, '**' cross-segment, '?' single non-slash).
+  (def- glob-match-p ((glob str) (path str)) -> bool
+    (glob-match-loop glob (len glob) path (len path) 0 0 -1 -1 -1 -1))
+
+  ;; True when rule glob matches at least one path in active-paths.
+  (def- rule-hits-any-p ((glob str) (paths (list str))) -> bool
+    (cond
+      ((null paths) nil)
+      ((glob-match-p glob (car paths)) t)
+      (t (rule-hits-any-p glob (cdr paths)))))
+
+  ;; Insert MicroRule sorted ascending by name, skipping duplicate names.
+  (def- insert-rule-sorted ((r MicroRule) (xs (list MicroRule))) -> (list MicroRule)
+    (cond
+      ((null xs) (list r))
+      ((equal (microrule-name r) (microrule-name (car xs))) xs)
+      ((str-lt-p (microrule-name r) (microrule-name (car xs))) (cons r xs))
+      (t (cons (car xs) (insert-rule-sorted r (cdr xs))))))
+
+  ;; Collect and deterministically sort all rules triggered by active-paths.
+  (def- collect-rules-loop ((rules (list MicroRule)) (paths (list str)) (acc (list MicroRule))) -> (list MicroRule)
+    (if (null rules)
+      acc
+      (let ((r (car rules)))
+        (if (and (fx> (len (microrule-name r)) 0)
+                 (rule-hits-any-p (microrule-glob r) paths))
+          (collect-rules-loop (cdr rules) paths (insert-rule-sorted r acc))
+          (collect-rules-loop (cdr rules) paths acc)))))
+
+  ;; Bound sorted rules so cumulative body characters stay within max-chars.
+  (def- bound-rules-loop ((rules (list MicroRule)) (max-chars i64) (used i64)
+                          (acc (list MicroRule))) -> (list MicroRule)
+    (if (null rules)
+      (reverse acc)
+      (let* ((r (car rules))
+             (cost (len (microrule-body r))))
+        (if (fx<= (fx+ used cost) max-chars)
+          (bound-rules-loop (cdr rules) max-chars (fx+ used cost) (cons r acc))
+          (bound-rules-loop (cdr rules) max-chars used acc)))))
+
+  ;; Match active paths against rules, deduplicate by name, sort ascending, and cap body chars.
+  (def match-micro-rules ((rules (list MicroRule)) (active-paths (list str)) (max-chars i64)) -> (list MicroRule)
+    (if (or (fx<= max-chars 0) (null active-paths))
+      nil
+      (bound-rules-loop (collect-rules-loop rules active-paths nil) max-chars 0 nil)))
+
+  ;; True when status symbol is one of 'pending, 'in_progress, 'done, or 'blocked.
+  (def- valid-todo-status-p ((st sym)) -> bool
+    (or (equal st 'pending) (equal st 'in_progress)
+        (equal st 'done) (equal st 'blocked)))
+
+  ;; Replace existing item with matching id in-place, or append if absent.
+  (def- todo-upsert-loop ((items (list TodoItem)) (item TodoItem) (found bool)
+                          (acc (list TodoItem))) -> (list TodoItem)
+    (if (null items)
+      (reverse (if found acc (cons item acc)))
+      (let ((cur (car items)))
+        (if (equal (todoitem-id cur) (todoitem-id item))
+          (todo-upsert-loop (cdr items) item t (cons item acc))
+          (todo-upsert-loop (cdr items) item found (cons cur acc))))))
+
+  ;; Validate and insert or update a TodoItem by id preserving board order.
+  (def todo-upsert ((items (list TodoItem)) (item TodoItem)) -> (res/Result (list TodoItem) str)
+    (let ((tid (trim-ws (todoitem-id item)))
+          (txt (trim-ws (todoitem-text item)))
+          (st (todoitem-status item)))
+      (cond
+        ((fx= (len tid) 0) (res/Err "todo id must not be empty"))
+        ((fx= (len txt) 0) (res/Err "todo text must not be empty"))
+        ((not (valid-todo-status-p st)) (res/Err "invalid todo status"))
+        (t (res/Ok (todo-upsert-loop items (make-todoitem tid txt st) nil nil))))))
+
+  ;; Map todo status symbol to compact ASCII checkbox marker.
+  (def- todo-marker ((st sym)) -> str
+    (cond
+      ((equal st 'done) "[x]")
+      ((equal st 'in_progress) "[~]")
+      ((equal st 'blocked) "[!]")
+      (t "[ ]")))
+
+  ;; Format all todo lines into sb while tallying done, active, and blocked counts.
+  (def- todo-fmt-loop ((items (list TodoItem)) (done-c i64) (act-c i64) (blk-c i64)
+                       (sb !strbuf)) -> (tuple i64 i64 i64 str)
+    (if (null items)
+      (vec done-c act-c blk-c (strbuf-to-str sb))
+      (let* ((it (car items))
+             (st (todoitem-status it))
+             (d2 (if (equal st 'done) (fx+ done-c 1) done-c))
+             (a2 (if (equal st 'in_progress) (fx+ act-c 1) act-c))
+             (b2 (if (equal st 'blocked) (fx+ blk-c 1) blk-c))
+             (line (cat "\n" (todo-marker st) " " (todoitem-id it) ": " (todoitem-text it))))
+        (todo-fmt-loop (cdr items) d2 a2 b2 (strbuf-push-str! sb line)))))
+
+  ;; Format the task checklist board with summary counts.
+  (def todo-format-board ((items (list TodoItem))) -> str
+    (if (null items)
+      "Tasks: 0/0 done"
+      (let ((t4 (todo-fmt-loop items 0 0 0 (strbuf-new 256))))
+        (cat "Tasks: " (str (at t4 0)) "/" (str (len items))
+             " done, " (str (at t4 1)) " active, " (str (at t4 2)) " blocked"
+             (at t4 3)))))
+
+  ;; Resolve (architect-model . editor-model) falling back safely to primary when blank.
+  (def resolve-role-model-pair ((primary str) (architect-opt str) (editor-opt str)) -> (pair str str)
+    (let* ((p (trim-ws primary))
+           (a (trim-ws architect-opt))
+           (e (trim-ws editor-opt)))
+      (cons (if (fx> (len a) 0) a p)
+            (if (fx> (len e) 0) e p))))
+
+  ;; Clamp integer to non-negative value.
+  (def- nonneg ((x i64)) -> i64
+    (if (fx> x 0) x 0))
+
+  ;; Compute integer basis points (0..10000) for num/den with zero-denominator guard.
+  (def- ratio-bps ((num i64) (den i64)) -> i64
+    (if (fx<= den 0)
+      0
+      (let ((v (fx/ (fx* (nonneg num) 10000) den)))
+        (if (fx> v 10000) 10000 v))))
+
+  ;; Accumulate step counts and token totals across a trajectory list.
+  (def- score-loop ((steps (list TrajectoryStep)) (n i64) (ok-c i64) (err-c i64)
+                    (in-t i64) (out-t i64) (hit-t i64) (completed bool)) -> TrajectoryScore
+    (if (null steps)
+      (let* ((clamped-hit (if (fx> hit-t in-t) in-t hit-t))
+             (comp-bps (if completed 10000 0))
+             (err-bps (ratio-bps err-c n))
+             (hit-bps (ratio-bps clamped-hit in-t))
+             (ok-bps (ratio-bps ok-c n))
+             (eff-bps (fx/ (fx+ (fx* ok-bps 7) (fx* hit-bps 3)) 10)))
+        (make-trajectoryscore n ok-c err-c in-t out-t hit-t comp-bps err-bps hit-bps eff-bps))
+      (let* ((st (car steps))
+             (is-ok (trajectorystep-ok st)))
+        (score-loop (cdr steps)
+                    (fx+ n 1)
+                    (if is-ok (fx+ ok-c 1) ok-c)
+                    (if is-ok err-c (fx+ err-c 1))
+                    (fx+ in-t (nonneg (trajectorystep-in-tok st)))
+                    (fx+ out-t (nonneg (trajectorystep-out-tok st)))
+                    (fx+ hit-t (nonneg (trajectorystep-cache-hit st)))
+                    completed))))
+
+  ;; Score a trajectory returning deterministic counts and 0..10000 bps metrics.
+  ;; Efficiency bps = (7 * ok-rate-bps + 3 * cache-hit-bps) / 10.
+  (def score-trajectory ((steps (list TrajectoryStep)) (completed bool)) -> TrajectoryScore
+    (score-loop steps 0 0 0 0 0 0 completed)))

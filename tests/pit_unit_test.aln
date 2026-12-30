@@ -1,0 +1,727 @@
+;;; tests/pit_unit_test.aln -- Fast Pure-Alien unit & mutation-killing test suite
+;;; Targets src/alien_harness/llm_cost.aln, src/alien_harness/schema.aln, and
+;;; src/alien_harness/rpc_wire.aln, and src/alien_harness/cli_opts.aln for high alien-pit mutation coverage.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import alien_harness.llm_cost :as lc)
+(import alien_harness.schema :as sch)
+(import alien_harness.rpc_wire :as wire)
+(import alien_harness.cli_opts :as cli)
+
+;; Assert condition ok and log failing case name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    t
+    (progn
+      (print-err (cat "[FAIL] " name))
+      nil)))
+
+;; Assert pair of i64 equals expected (a . b).
+(def- chk-pair ((name str) (got (pair i64 i64)) (a i64) (b i64)) -> bool !io
+  (chk name (and (fx= (car got) a) (fx= (cdr got) b))))
+
+;; Assert 4-tuple of i64 equals expected values.
+(def- chk-t4 ((name str) (got (tuple i64 i64 i64 i64)) (a i64) (b i64) (c i64) (d i64)) -> bool !io
+  (chk name (and (fx= (at got 0) a) (fx= (at got 1) b)
+                 (fx= (at got 2) c) (fx= (at got 3) d))))
+
+;; Assert 5-tuple cost breakdown equals expected values and maintains sum invariant.
+(def- chk-t5 ((name str) (got (tuple i64 i64 i64 i64 i64))
+              (a i64) (b i64) (c i64) (d i64) (tot i64)) -> bool !io
+  (chk name (and (fx= (at got 0) a) (fx= (at got 1) b)
+                 (fx= (at got 2) c) (fx= (at got 3) d)
+                 (fx= (at got 4) tot)
+                 (fx= (fx+ (fx+ (at got 0) (at got 1)) (fx+ (at got 2) (at got 3))) (at got 4)))))
+
+;; Assert Result f32-vec is Ok with expected length and lane 0/1 within tolerance.
+(def- chk-emb-ok ((name str) (r (res/Result f32-vec str)) (exp-len i64) (e0 f64) (e1 f64)) -> bool !io
+  (match r
+    ((res/Err msg) (chk (cat name " err=" msg) nil))
+    ((res/Ok v)
+     (let* ((n (len v))
+            (d0 (f64- (f32-vec-ref v 0) e0))
+            (d1 (if (fx> n 1) (f64- (f32-vec-ref v 1) e1) 0.0)))
+       (chk name (and (fx= n exp-len)
+                      (f64< (if (f64< d0 0.0) (f64- 0.0 d0) d0) 0.001)
+                      (f64< (if (f64< d1 0.0) (f64- 0.0 d1) d1) 0.001)))))))
+
+;; Assert Result f32-vec is Err and contains expected substring.
+(def- chk-emb-err ((name str) (r (res/Result f32-vec str)) (sub-msg str)) -> bool !io
+  (match r
+    ((res/Ok _) (chk (cat name " expected Err") nil))
+    ((res/Err msg) (chk (cat name " got=" msg) (fx>= (string-find msg sub-msg 0) 0)))))
+
+;; Assert parse-url succeeds with exact (tls, host, port, path).
+(def- chk-url-ok ((name str) (url str) (tls bool) (host str) (port i64) (path str)) -> bool !io
+  (match (lc/parse-url url)
+    ((res/Err msg) (chk (cat name " err=" msg) nil))
+    ((res/Ok tup)
+     (chk name (and (equal (at tup 0) tls)
+                    (equal (at tup 1) host)
+                    (fx= (at tup 2) port)
+                    (equal (at tup 3) path))))))
+
+;; Assert parse-url fails with Err containing expected substring.
+(def- chk-url-err-msg ((name str) (url str) (sub-msg str)) -> bool !io
+  (match (lc/parse-url url)
+    ((res/Ok _) (chk (cat name " expected Err") nil))
+    ((res/Err msg) (chk (cat name " got=" msg) (fx>= (string-find msg sub-msg 0) 0)))))
+
+;; Assert parse-url fails with Err.
+(def- chk-url-err ((name str) (url str)) -> bool !io
+  (match (lc/parse-url url)
+    ((res/Ok _) (chk (cat name " expected Err") nil))
+    ((res/Err _) t)))
+
+;; Build a JSON array of n copies of "1" using !strbuf for embedding dimension boundary tests.
+(def- build-ones-json-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-byte! s1 49)))
+      (build-ones-json-loop (fx+ i 1) n s2))))
+
+;; Return JSON array string "[1,1,...]" of length n.
+(def- build-ones-json ((n i64)) -> str
+  (build-ones-json-loop 0 n (strbuf-push-byte! (strbuf-new (fx+ (fx* n 2) 4)) 91)))
+
+;; Test model-cost-rates, whitespace/tab trimming, str-contains-p, and clamp-i64 boundaries.
+(def- test-model-rates-and-clamp () -> bool !io
+  (and
+    ;; Trimming leading/trailing spaces and tabs (ows-p, trim-lo, trim-hi) and match at index 0.
+    (chk-pair "rate-trim-space-tab" (lc/model-cost-rates " \t DEEPSEEK \t " "\tDeepSeek-V4-Pro ") 132 396)
+    (chk-pair "rate-trim-only-ws" (lc/model-cost-rates "   " "\t\t") 0 0)
+    (chk-pair "rate-trim-empty" (lc/model-cost-rates "" "") 0 0)
+    (chk-pair "rate-trim-single-char" (lc/model-cost-rates "x" "y") 0 0)
+    ;; Local providers always 0/0 even with paid model name.
+    (chk-pair "rate-ollama" (lc/model-cost-rates "ollama" "claude-opus-4-6") 0 0)
+    (chk-pair "rate-vllm" (lc/model-cost-rates "vllm" "gpt-5") 0 0)
+    (chk-pair "rate-local" (lc/model-cost-rates "local" "o1") 0 0)
+    (chk-pair "rate-llamacpp" (lc/model-cost-rates "llamacpp" "sonnet") 0 0)
+    (chk-pair "rate-lmstudio" (lc/model-cost-rates "lmstudio" "deepseek-chat") 0 0)
+    ;; Anthropic tiers (each or-branch tested at index 0 and non-zero offset).
+    (chk-pair "rate-opus-4-5" (lc/model-cost-rates "other" "opus-4-5") 500 2500)
+    (chk-pair "rate-opus-4-6" (lc/model-cost-rates "other" "claude-opus-4-6") 500 2500)
+    (chk-pair "rate-opus-4.5" (lc/model-cost-rates "other" "opus-4.5") 500 2500)
+    (chk-pair "rate-opus-4.6" (lc/model-cost-rates "other" "opus-4.6") 500 2500)
+    (chk-pair "rate-opus-5" (lc/model-cost-rates "other" "opus-5") 500 2500)
+    (chk-pair "rate-opus-legacy" (lc/model-cost-rates "other" "opus") 1500 7500)
+    (chk-pair "rate-sonnet" (lc/model-cost-rates "other" "sonnet") 300 1500)
+    (chk-pair "rate-claude-3-haiku" (lc/model-cost-rates "other" "claude-3-haiku") 25 125)
+    (chk-pair "rate-3-5-haiku" (lc/model-cost-rates "other" "3-5-haiku") 80 400)
+    (chk-pair "rate-3.5-haiku" (lc/model-cost-rates "other" "3.5-haiku") 80 400)
+    (chk-pair "rate-haiku" (lc/model-cost-rates "other" "haiku") 100 500)
+    ;; OpenAI tiers.
+    (chk-pair "rate-gpt5-nano" (lc/model-cost-rates "other" "gpt-5-nano") 5 40)
+    (chk-pair "rate-gpt5-mini" (lc/model-cost-rates "other" "gpt-5-mini") 25 200)
+    (chk-pair "rate-gpt5" (lc/model-cost-rates "other" "gpt-5") 125 1000)
+    (chk-pair "rate-gpt4o-mini" (lc/model-cost-rates "other" "gpt-4o-mini") 15 60)
+    (chk-pair "rate-gpt4o" (lc/model-cost-rates "other" "gpt-4o") 250 1000)
+    (chk-pair "rate-gpt41-nano" (lc/model-cost-rates "other" "gpt-4.1-nano") 10 40)
+    (chk-pair "rate-gpt41-mini" (lc/model-cost-rates "other" "gpt-4.1-mini") 40 160)
+    (chk-pair "rate-gpt41" (lc/model-cost-rates "other" "gpt-4.1") 200 800)
+    (chk-pair "rate-o3-mini" (lc/model-cost-rates "other" "o3-mini") 110 440)
+    (chk-pair "rate-o4-mini" (lc/model-cost-rates "other" "o4-mini") 110 440)
+    (chk-pair "rate-o3" (lc/model-cost-rates "other" "o3") 200 800)
+    (chk-pair "rate-o1" (lc/model-cost-rates "other" "o1") 1500 6000)
+    ;; DeepSeek tiers.
+    (chk-pair "rate-ds-v4-pro" (lc/model-cost-rates "other" "deepseek-v4-pro") 132 396)
+    (chk-pair "rate-ds-flash" (lc/model-cost-rates "other" "deepseek-flash") 30 120)
+    (chk-pair "rate-ds-v4-flash" (lc/model-cost-rates "other" "deepseek-v4-flash") 30 120)
+    (chk-pair "rate-ds-reasoner" (lc/model-cost-rates "other" "deepseek-reasoner") 28 42)
+    (chk-pair "rate-ds-chat" (lc/model-cost-rates "other" "deepseek-chat") 28 42)
+    (chk-pair "rate-ds-generic" (lc/model-cost-rates "other" "deepseek-v3") 28 42)
+    (chk-pair "rate-ds-provider" (lc/model-cost-rates "deepseek" "custom") 28 42)
+    ;; Gemini & Google & provider fallbacks (also kills and->or on gemini+pro clause).
+    (chk-pair "rate-flash-lite" (lc/model-cost-rates "other" "flash-lite") 10 40)
+    (chk-pair "rate-flash" (lc/model-cost-rates "other" "flash") 30 250)
+    (chk-pair "rate-gemini-pro" (lc/model-cost-rates "other" "gemini-pro") 125 1000)
+    (chk-pair "rate-google-pro" (lc/model-cost-rates "google" "my-pro") 125 1000)
+    (chk-pair "rate-gemini-prov-pro" (lc/model-cost-rates "gemini" "my-pro") 125 1000)
+    (chk-pair "rate-other-pro" (lc/model-cost-rates "other" "my-pro") 0 0)
+    (chk-pair "rate-other-gemini-nonpro" (lc/model-cost-rates "other" "gemini-exp") 0 0)
+    (chk-pair "rate-fallback-anth" (lc/model-cost-rates "anthropic" "custom") 300 1500)
+    (chk-pair "rate-fallback-goog" (lc/model-cost-rates "google" "custom") 125 1000)
+    (chk-pair "rate-fallback-gem" (lc/model-cost-rates "gemini" "custom") 125 1000)
+    (chk-pair "rate-fallback-oai" (lc/model-cost-rates "openai" "custom") 200 800)
+    (chk-pair "rate-fallback-oair" (lc/model-cost-rates "openai-responses" "custom") 200 800)
+    (chk-pair "rate-fallback-resp" (lc/model-cost-rates "responses" "custom") 200 800)
+    (chk-pair "rate-fallback-unk" (lc/model-cost-rates "acme" "custom") 0 0)
+    ;; clamp-i64 including hi < 0 to kill fx<= -> fx< at x = 0.
+    (chk "clamp-neg" (fx= (lc/clamp-i64 -5 10) 0))
+    (chk "clamp-zero" (fx= (lc/clamp-i64 0 10) 0))
+    (chk "clamp-zero-neg-hi" (fx= (lc/clamp-i64 0 -5) 0))
+    (chk "clamp-mid" (fx= (lc/clamp-i64 7 10) 7))
+    (chk "clamp-hi" (fx= (lc/clamp-i64 10 10) 10))
+    (chk "clamp-above" (fx= (lc/clamp-i64 11 10) 10))))
+
+;; Test cache-read-factor20 and model-cache-rates-micro across all providers and overrides.
+(def- test-cache-rates () -> bool !io
+  (and
+    ;; cache-read-factor20
+    (chk "crf-anth" (fx= (lc/cache-read-factor20 "anthropic" "x") 2))
+    (chk "crf-gem25" (fx= (lc/cache-read-factor20 "other" "gemini-2.5-pro") 2))
+    (chk "crf-gem3" (fx= (lc/cache-read-factor20 "other" "gemini-3-flash") 2))
+    (chk "crf-gem4" (fx= (lc/cache-read-factor20 "other" "gemini-4") 2))
+    (chk "crf-goog" (fx= (lc/cache-read-factor20 "google" "old") 5))
+    (chk "crf-gem-prov" (fx= (lc/cache-read-factor20 "gemini" "old") 5))
+    (chk "crf-gem-mod" (fx= (lc/cache-read-factor20 "other" "gemini-1.5") 5))
+    (chk "crf-gpt5" (fx= (lc/cache-read-factor20 "openai" "gpt-5") 2))
+    (chk "crf-ds-mod" (fx= (lc/cache-read-factor20 "other" "deepseek-chat") 2))
+    (chk "crf-ds-prov" (fx= (lc/cache-read-factor20 "deepseek" "custom") 2))
+    (chk "crf-o3-mini" (fx= (lc/cache-read-factor20 "openai" "o3-mini") 10))
+    (chk "crf-o4-mini" (fx= (lc/cache-read-factor20 "openai" "o4-mini") 10))
+    (chk "crf-o1" (fx= (lc/cache-read-factor20 "openai" "o1") 10))
+    (chk "crf-gpt4o" (fx= (lc/cache-read-factor20 "openai" "gpt-4o") 10))
+    (chk "crf-o3" (fx= (lc/cache-read-factor20 "openai" "o3") 5))
+    (chk "crf-gpt41" (fx= (lc/cache-read-factor20 "openai" "gpt-4.1") 5))
+    (chk "crf-default" (fx= (lc/cache-read-factor20 "other" "other") 2))
+    ;; model-cache-rates-micro: defaults, 0 overrides, negative overrides, positive overrides.
+    (chk-t4 "mcr-ds-v4-pro-def" (lc/model-cache-rates-micro "deepseek" "deepseek-v4-pro" 0 0) 1320000 3960000 44000 0)
+    (chk-t4 "mcr-ds-v4-pro-ovr" (lc/model-cache-rates-micro "other" "deepseek-v4-pro" 2000000 5000000) 2000000 5000000 66000 0)
+    (chk-t4 "mcr-ds-flash-def" (lc/model-cache-rates-micro "deepseek" "deepseek-flash" 0 0) 300000 1200000 6000 0)
+    (chk-t4 "mcr-ds-v4-flash-ovr" (lc/model-cache-rates-micro "other" "deepseek-v4-flash" 1000000 2000000) 1000000 2000000 20000 0)
+    (chk-t4 "mcr-ds-chat-def" (lc/model-cache-rates-micro "deepseek" "deepseek-chat" 0 0) 280000 420000 28000 0)
+    (chk-t4 "mcr-ds-chat-neg-ovr" (lc/model-cache-rates-micro "deepseek" "deepseek-chat" -10 -20) 280000 420000 28000 0)
+    (chk-t4 "mcr-ds-chat-ovr" (lc/model-cache-rates-micro "deepseek" "deepseek-chat" 500000 900000) 500000 900000 50000 0)
+    (chk-t4 "mcr-oai-4o-def" (lc/model-cache-rates-micro "openai" "gpt-4o" 0 0) 2500000 10000000 1250000 3125000)
+    (chk-t4 "mcr-oai-4o-ovr" (lc/model-cache-rates-micro "openai" "gpt-4o" 400000 800000) 400000 800000 200000 500000)
+    (chk-t4 "mcr-anth-def" (lc/model-cache-rates-micro "anthropic" "claude-sonnet-4" 0 0) 3000000 15000000 300000 3750000)))
+
+;; Test exact cost breakdowns, mul-div-20m/1m large carries, and distribute-one-carry ties.
+(def- test-cost-breakdowns () -> bool !io
+  (and
+    ;; Large inputs exercising qa>0, qb>0, ra>0, rb>0, prod-r >= d in mul-div-20m.
+    ;; in: 25000007 * (1500003 * 20) / 20000000 = 25000007 * 1500003 / 1000000 = 37500085.500021
+    ;; out: 1000000 * 2000000 / 1000000 = 2000000
+    ;; cr (cf=5): 24000003 * (1500003 * 5) / 20000000 = 9000019.12500225
+    ;; cw (25): 21000001 * (1500003 * 25) / 20000000 = 39375080.62500375
+    ;; Remainders / 20M: ri=10000420, ro=0, rcr=2500045, rcw=12500075 -> sum=25000540 -> carry=1 to rcw!
+    (chk-t5 "cbm-ex-large"
+      (lc/compute-cost-breakdown-micro-ex 1500003 2000000 5 25000007 1000000 24000003 21000001)
+      37500085 2000000 9000019 39375081 87875185)
+    ;; compute-cost-breakdown-micro wrapper (cr-fac20 = 2 = 0.1x) + non-zero ro carry killing fx+ -> fx-.
+    (chk-t5 "cbm-wrapper"
+      (lc/compute-cost-breakdown-micro 1000000 2000000 1000000 500000 1000000 1000000)
+      1000000 1000000 100000 1250000 3350000)
+    (chk-t5 "cbm-ex-ro-carry"
+      (lc/compute-cost-breakdown-micro-ex 600000 600000 2 1 1 0 0)
+      1 0 0 0 1)
+    ;; Large inputs exercising qa>0, qb>0, ra>0, rb>0, prod-r >= d in mul-div-1m.
+    ;; 2345678 * 3456789 / 1000000 = 8108513 rem 907942
+    ;; 1234567 * 2345678 / 1000000 = 2895896 rem 651426
+    ;; 3456789 * 1234567 / 1000000 = 4267637 rem 625363
+    ;; 1500001 * 1500001 / 1000000 = 2250003 rem 000001
+    ;; r-sum = 2184732 -> carry=2 to ri and ro.
+    (chk-t5 "cbe-large"
+      (lc/compute-cost-breakdown-exact 3456789 2345678 1234567 1500001 2345678 1234567 3456789 1500001)
+      8108514 2895897 4267637 2250003 17522051)
+    ;; Carry distribution: test every branch & tie in distribute-one-carry.
+    ;; carry=0 (all rem 200000, sum 800000 < 1000000).
+    (chk-t5 "carry-0" (lc/compute-cost-breakdown-exact 200000 200000 200000 200000 1 1 1 1) 0 0 0 0 0)
+    ;; carry=1 to ri (ri=600k, ro=500k, rcr=100k, rcw=100k -> sum 1.3M).
+    (chk-t5 "carry-ri" (lc/compute-cost-breakdown-exact 600000 500000 100000 100000 1 1 1 1) 1 0 0 0 1)
+    ;; carry=1 to ro (ri=500k, ro=600k, rcr=100k, rcw=100k).
+    (chk-t5 "carry-ro" (lc/compute-cost-breakdown-exact 500000 600000 100000 100000 1 1 1 1) 0 1 0 0 1)
+    ;; carry=1 to rcr (ri=100k, ro=200k, rcr=700k, rcw=100k).
+    (chk-t5 "carry-rcr" (lc/compute-cost-breakdown-exact 100000 200000 700000 100000 1 1 1 1) 0 0 1 0 1)
+    ;; carry=1 to rcw (ri=100k, ro=200k, rcr=300k, rcw=700k).
+    (chk-t5 "carry-rcw" (lc/compute-cost-breakdown-exact 100000 200000 300000 700000 1 1 1 1) 0 0 0 1 1)
+    ;; Ties for fx>= -> fx> boundaries:
+    ;; ri == ro == 500k, rcr=0, rcw=0 -> carry=1 goes to ri (1,0,0,0).
+    (chk-t5 "carry-tie-ri-ro" (lc/compute-cost-breakdown-exact 500000 500000 0 0 1 1 1 1) 1 0 0 0 1)
+    ;; ri == rcr == 500k, ro=0, rcw=0 -> carry=1 goes to ri (1,0,0,0).
+    (chk-t5 "carry-tie-ri-rcr" (lc/compute-cost-breakdown-exact 500000 0 500000 0 1 1 1 1) 1 0 0 0 1)
+    ;; ri == rcw == 500k, ro=0, rcr=0 -> carry=1 goes to ri (1,0,0,0).
+    (chk-t5 "carry-tie-ri-rcw" (lc/compute-cost-breakdown-exact 500000 0 0 500000 1 1 1 1) 1 0 0 0 1)
+    ;; ro == rcr == 500k, ri=0, rcw=0 -> carry=1 goes to ro (0,1,0,0).
+    (chk-t5 "carry-tie-ro-rcr" (lc/compute-cost-breakdown-exact 0 500000 500000 0 1 1 1 1) 0 1 0 0 1)
+    ;; ro == rcw == 500k, ri=0, rcr=0 -> carry=1 goes to ro (0,1,0,0).
+    (chk-t5 "carry-tie-ro-rcw" (lc/compute-cost-breakdown-exact 0 500000 0 500000 1 1 1 1) 0 1 0 0 1)
+    ;; rcr == rcw == 500k, ri=0, ro=0 -> carry=1 goes to rcr (0,0,1,0).
+    (chk-t5 "carry-tie-rcr-rcw" (lc/compute-cost-breakdown-exact 0 0 500000 500000 1 1 1 1) 0 0 1 0 1)
+    ;; carry=3 (all 4 rem=800k -> sum=3.2M, carry=3 -> ri,ro,rcr get +1, rcw gets 0).
+    (chk-t5 "carry-3" (lc/compute-cost-breakdown-exact 800000 800000 800000 800000 1 1 1 1) 1 1 1 0 3)
+    ;; carry=2 where ro and rcw win (ri=100k, ro=900k, rcr=200k, rcw=900k -> sum=2.1M).
+    (chk-t5 "carry-2-ro-rcw" (lc/compute-cost-breakdown-exact 100000 900000 200000 900000 1 1 1 1) 0 1 0 1 2)
+    ;; Negative and overflow token inputs clamped safely.
+    (chk-t5 "cbe-neg" (lc/compute-cost-breakdown-exact 1000000 1000000 100000 100000 -5 -5 -5 -5) 0 0 0 0 0)
+    (chk-t5 "cbe-clamp" (lc/compute-cost-breakdown-exact 20000000000 0 0 0 2000000000 0 0 0) 10000000000000 0 0 0 10000000000000)))
+
+;; Test cache-hit-rate-bps, format-bps-pct, estimate-cache-savings-micro, and format-micro-usd.
+(def- test-bps-and-formatting () -> bool !io
+  (and
+    ;; cache-hit-rate-bps edge cases.
+    (chk "bps-zero" (fx= (lc/cache-hit-rate-bps 0 0 0) 0))
+    (chk "bps-neg" (fx= (lc/cache-hit-rate-bps -10 -20 -30) 0))
+    (chk "bps-0pct" (fx= (lc/cache-hit-rate-bps 100 0 0) 0))
+    (chk "bps-100pct" (fx= (lc/cache-hit-rate-bps 0 100 0) 10000))
+    (chk "bps-50pct" (fx= (lc/cache-hit-rate-bps 100 100 0) 5000))
+    (chk "bps-with-cw" (fx= (lc/cache-hit-rate-bps 100 100 200) 2500))
+    (chk "bps-1bp" (fx= (lc/cache-hit-rate-bps 9999 1 0) 1))
+    (chk "bps-clamp" (fx= (lc/cache-hit-rate-bps 2000000000 2000000000 0) 5000))
+    ;; format-bps-pct (pad2-zeros width boundary 1 vs 2).
+    (chk "fbps-neg" (equal (lc/format-bps-pct -5) "0.00%"))
+    (chk "fbps-0" (equal (lc/format-bps-pct 0) "0.00%"))
+    (chk "fbps-5" (equal (lc/format-bps-pct 5) "0.05%"))
+    (chk "fbps-10" (equal (lc/format-bps-pct 10) "0.10%"))
+    (chk "fbps-99" (equal (lc/format-bps-pct 99) "0.99%"))
+    (chk "fbps-8550" (equal (lc/format-bps-pct 8550) "85.50%"))
+    (chk "fbps-10000" (equal (lc/format-bps-pct 10000) "100.00%"))
+    (chk "fbps-over" (equal (lc/format-bps-pct 50000) "100.00%"))
+    ;; estimate-cache-savings-micro.
+    (chk "sav-local" (fx= (lc/estimate-cache-savings-micro "ollama" "llama3" 0 0 1000000) 0))
+    (chk "sav-ds-chat" (fx= (lc/estimate-cache-savings-micro "deepseek" "deepseek-chat" 0 0 1000000) 252000))
+    (chk "sav-ds-v4-pro" (fx= (lc/estimate-cache-savings-micro "deepseek" "deepseek-v4-pro" 0 0 500000) 638000))
+    (chk "sav-oai-ovr" (fx= (lc/estimate-cache-savings-micro "openai" "gpt-4o" 1000000 0 1000000) 500000))
+    (chk "sav-zero-tok" (fx= (lc/estimate-cache-savings-micro "anthropic" "claude-sonnet-4" 0 0 0) 0))
+    ;; format-micro-usd (pad6-zeros boundaries 1..6 digits, negative, zero).
+    (chk "fusd-neg" (equal (lc/format-micro-usd -1) "$0.000000"))
+    (chk "fusd-0" (equal (lc/format-micro-usd 0) "$0.000000"))
+    (chk "fusd-1" (equal (lc/format-micro-usd 1) "$0.000001"))
+    (chk "fusd-100" (equal (lc/format-micro-usd 100) "$0.000100"))
+    (chk "fusd-123456" (equal (lc/format-micro-usd 123456) "$0.123456"))
+    (chk "fusd-1m" (equal (lc/format-micro-usd 1000000) "$1.000000"))
+    (chk "fusd-big" (equal (lc/format-micro-usd 12345678) "$12.345678"))))
+
+;; Test parse-embedding-json across OpenAI, Ollama, bare arrays, errors, and dimension bounds.
+(def- test-embedding-json () -> bool !io
+  (and
+    (chk-emb-err "emb-bad-json" (lc/parse-embedding-json "{bad") "invalid embedding JSON")
+    (chk-emb-err "emb-root-num" (lc/parse-embedding-json "42") "must be an object or array")
+    (chk-emb-err "emb-empty" (lc/parse-embedding-json "[]") "out of bounds")
+    (chk-emb-err "emb-zero-norm" (lc/parse-embedding-json "[0.0, 0.0]") "zero or non-finite")
+    (chk-emb-err "emb-non-num" (lc/parse-embedding-json "[1.0, \"a\"]") "non-numeric")
+    (chk-emb-ok "emb-bare-f64" (lc/parse-embedding-json "[3.0, 4.0]") 2 0.6 0.8)
+    (chk-emb-ok "emb-bare-int" (lc/parse-embedding-json "[3, 4]") 2 0.6 0.8)
+    (chk-emb-ok "emb-bigint" (lc/parse-embedding-json "[100000000000000000000, 0]") 2 1.0 0.0)
+    (chk-emb-err "emb-inf-norm" (lc/parse-embedding-json "[1e40]") "zero or non-finite")
+    (chk-emb-ok "emb-dim1" (lc/parse-embedding-json "[5.0]") 1 1.0 0.0)
+    (chk-emb-ok "emb-openai" (lc/parse-embedding-json "{\"data\":[{\"embedding\":[0, 5]}]}") 2 0.0 1.0)
+    (chk-emb-err "emb-openai-empty" (lc/parse-embedding-json "{\"data\":[]}") "missing")
+    (chk-emb-ok "emb-ollama-one" (lc/parse-embedding-json "{\"embedding\":[6.0, 8.0]}") 2 0.6 0.8)
+    (chk-emb-ok "emb-ollama-many" (lc/parse-embedding-json "{\"embeddings\":[[0.0, 2.0]]}") 2 0.0 1.0)
+    (chk-emb-err "emb-ollama-empty" (lc/parse-embedding-json "{\"embeddings\":[]}") "missing")
+    (chk-emb-err "emb-err-obj" (lc/parse-embedding-json "{\"error\":{\"message\":\"bad key\"}}") "bad key")
+    (chk-emb-err "emb-err-obj-def" (lc/parse-embedding-json "{\"error\":{}}") "embedding API error: error")
+    (chk-emb-err "emb-err-str" (lc/parse-embedding-json "{\"error\":\"rate limited\"}") "rate limited")
+    (chk-emb-ok "emb-err-empty-str" (lc/parse-embedding-json "{\"error\":\"\",\"embedding\":[4.0]}") 1 1.0 0.0)
+    (chk-emb-err "emb-missing" (lc/parse-embedding-json "{\"foo\":1}") "missing")
+    (chk-emb-err "emb-dim-8193" (lc/parse-embedding-json (build-ones-json 8193)) "out of bounds")
+    ;; Dim 8192 is valid (kills fx> 8192 -> fx>= 8192).
+    (match (lc/parse-embedding-json (build-ones-json 8192))
+      ((res/Ok v) (chk "emb-dim-8192" (fx= (len v) 8192)))
+      ((res/Err msg) (chk (cat "emb-dim-8192 err=" msg) nil)))))
+
+;; Test control bytes, URL token safety, HTTP header validation, URL encoding, uint/hex parsers.
+(def- test-parsers-and-validators () -> bool !io
+  (let ((s-ctl31 (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 31)))
+        (s-del (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 127)))
+        (s-tab (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 9)))
+        (s-lf (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 10))))
+    (and
+      ;; has-ctl-byte-loop boundaries: 31 (ctl), 32 (ok), 126 (ok), 127 (ctl).
+      (chk "ctl-empty" (not (lc/has-ctl-byte-loop "" 0 0)))
+      (chk "ctl-space-tilde" (not (lc/has-ctl-byte-loop " ~" 0 2)))
+      (chk "ctl-31" (lc/has-ctl-byte-loop s-ctl31 0 1))
+      (chk "ctl-127" (lc/has-ctl-byte-loop s-del 0 1))
+      (chk "ctl-lf" (lc/has-ctl-byte-loop (cat "ok" s-lf "x") 0 4))
+      ;; url-token-safe-p.
+      (chk "uts-ok" (lc/url-token-safe-p "https://a.com/v1"))
+      (chk "uts-space-0" (not (lc/url-token-safe-p " https://a.com")))
+      (chk "uts-space-mid" (not (lc/url-token-safe-p "a b")))
+      (chk "uts-ctl" (not (lc/url-token-safe-p (cat "a" s-lf "b"))))
+      ;; valid-header-name-loop & tchar-p boundaries.
+      (chk "hdr-empty" (not (lc/valid-header-name-loop "" 0 0)))
+      (chk "hdr-digits-alpha" (lc/valid-header-name-loop "09AZaz" 0 6))
+      (chk "hdr-specials" (lc/valid-header-name-loop "!#$%&'*+-.^_`|~" 0 15))
+      (chk "hdr-bad-slash" (not (lc/valid-header-name-loop "/" 0 1)))
+      (chk "hdr-bad-colon" (not (lc/valid-header-name-loop ":" 0 1)))
+      (chk "hdr-bad-at" (not (lc/valid-header-name-loop "@" 0 1)))
+      (chk "hdr-bad-lbrack" (not (lc/valid-header-name-loop "[" 0 1)))
+      (chk "hdr-bad-lbrace" (not (lc/valid-header-name-loop "{" 0 1)))
+      (chk "hdr-bad-space" (not (lc/valid-header-name-loop "X Foo" 0 5)))
+      ;; url-encode-segment & hex-nibble-byte & unreserved-url-byte-p.
+      (chk "uenc-empty" (equal (lc/url-encode-segment "") ""))
+      (chk "uenc-unres" (equal (lc/url-encode-segment "09AZaz-._~") "09AZaz-._~"))
+      (chk "uenc-bounds" (equal (lc/url-encode-segment "/:@[`{") "%2F%3A%40%5B%60%7B"))
+      (chk "uenc-nibbles" (equal (lc/url-encode-segment (cat s-tab s-lf " ?")) "%09%0A%20%3F"))
+      ;; parse-uint-loop boundaries.
+      (chk "uint-empty" (fx= (lc/parse-uint-loop "" 0 0 0) -1))
+      (chk "uint-0" (fx= (lc/parse-uint-loop "0" 0 1 0) 0))
+      (chk "uint-9" (fx= (lc/parse-uint-loop "9" 0 1 0) 9))
+      (chk "uint-42" (fx= (lc/parse-uint-loop "42" 0 2 0) 42))
+      (chk "uint-slash" (fx= (lc/parse-uint-loop "/" 0 1 0) -1))
+      (chk "uint-colon" (fx= (lc/parse-uint-loop ":" 0 1 0) -1))
+      (chk "uint-max-edge" (fx= (lc/parse-uint-loop "1000000000" 0 10 0) 1000000000))
+      (chk "uint-overflow" (fx= (lc/parse-uint-loop "10000000010" 0 11 0) -1))
+      ;; parse-hex-loop boundaries.
+      (chk "hex-empty" (fx= (lc/parse-hex-loop "" 0 0 0 0) -1))
+      (chk "hex-delim-only" (fx= (lc/parse-hex-loop ";ext" 0 4 0 0) -1))
+      (chk "hex-space-only" (fx= (lc/parse-hex-loop " " 0 1 0 0) -1))
+      (chk "hex-tab-only" (fx= (lc/parse-hex-loop s-tab 0 1 0 0) -1))
+      (chk "hex-09" (fx= (lc/parse-hex-loop "09" 0 2 0 0) 9))
+      (chk "hex-0A" (fx= (lc/parse-hex-loop "0A" 0 2 0 0) 10))
+      (chk "hex-0a" (fx= (lc/parse-hex-loop "0a" 0 2 0 0) 10))
+      (chk "hex-AF" (fx= (lc/parse-hex-loop "AF" 0 2 0 0) 175))
+      (chk "hex-af" (fx= (lc/parse-hex-loop "af" 0 2 0 0) 175))
+      (chk "hex-semi" (fx= (lc/parse-hex-loop "1aB0;ext" 0 8 0 0) 6832))
+      (chk "hex-space" (fx= (lc/parse-hex-loop "ff " 0 3 0 0) 255))
+      (chk "hex-tab" (fx= (lc/parse-hex-loop (cat "10" s-tab) 0 3 0 0) 16))
+      (chk "hex-bad-47" (fx= (lc/parse-hex-loop "/" 0 1 0 0) -1))
+      (chk "hex-bad-58" (fx= (lc/parse-hex-loop ":" 0 1 0 0) -1))
+      (chk "hex-bad-64" (fx= (lc/parse-hex-loop "@" 0 1 0 0) -1))
+      (chk "hex-bad-71" (fx= (lc/parse-hex-loop "G" 0 1 0 0) -1))
+      (chk "hex-bad-96" (fx= (lc/parse-hex-loop "`" 0 1 0 0) -1))
+      (chk "hex-bad-103" (fx= (lc/parse-hex-loop "g" 0 1 0 0) -1))
+      (chk "hex-max-edge" (fx= (lc/parse-hex-loop "10000000" 0 8 0 0) 268435456))
+      (chk "hex-overflow" (fx= (lc/parse-hex-loop "100000010" 0 9 0 0) -1)))))
+
+;; Test parse-url, env keys, trim-slash, base-ends-with-v1-p, valid-api-base-url-p, dialects, endpoints.
+(def- test-urls-and-dialects () -> bool !io
+  (and
+    ;; parse-url valid & invalid cases.
+    (chk-url-err "url-empty" "")
+    (chk-url-err "url-space" "https://a b")
+    (chk-url-err "url-frag-0" "#frag")
+    (chk-url-err "url-scheme-ftp" "ftp://example.com")
+    (chk-url-err-msg "url-https-bare" "https://" "unsupported URL scheme")
+    (chk-url-err-msg "url-http-bare" "http://" "unsupported URL scheme")
+    (chk-url-err "url-no-host-sl" "https:///v1")
+    (chk-url-err "url-no-host-qm" "https://?a=1")
+    (chk-url-err "url-userinfo" "https://user@example.com/v1")
+    (chk-url-err "url-userinfo-0" "https://@example.com/v1")
+    (chk-url-ok "url-https-def" "https://api.example.com" t "api.example.com" 443 "/")
+    (chk-url-ok "url-http-def" "http://api.example.com" nil "api.example.com" 80 "/")
+    (chk-url-ok "url-frag-strip" "https://api.example.com/v1#top" t "api.example.com" 443 "/v1")
+    (chk-url-ok "url-q-only" "https://api.example.com?a=1" t "api.example.com" 443 "/?a=1")
+    (chk-url-ok "url-sl-then-q" "https://api.example.com/v1?a=1" t "api.example.com" 443 "/v1?a=1")
+    (chk-url-ok "url-q-then-sl" "https://api.example.com?a=/b" t "api.example.com" 443 "/?a=/b")
+    (chk-url-ok "url-port-1" "http://localhost:1/x" nil "localhost" 1 "/x")
+    (chk-url-ok "url-port-65535" "https://localhost:65535/x" t "localhost" 65535 "/x")
+    (chk-url-err "url-port-0" "http://localhost:0/x")
+    (chk-url-err "url-port-65536" "http://localhost:65536/x")
+    (chk-url-err "url-empty-host-port" "http://:8080/x")
+    (chk-url-ok "url-ipv6-def" "https://[::1]/v1" t "::1" 443 "/v1")
+    (chk-url-ok "url-ipv6-p1" "http://[::1]:1" nil "::1" 1 "/")
+    (chk-url-ok "url-ipv6-pmax" "http://[::1]:65535/v1" nil "::1" 65535 "/v1")
+    (chk-url-err "url-ipv6-p0" "http://[::1]:0/v1")
+    (chk-url-err "url-ipv6-p65536" "http://[::1]:65536/v1")
+    (chk-url-err "url-ipv6-empty" "http://[]/v1")
+    (chk-url-err "url-ipv6-unclosed" "http://[::1/v1")
+    (chk-url-err "url-ipv6-badtail" "http://[::1]abc/v1")
+    ;; resolve-provider-env-key.
+    (chk "env-anth" (equal (lc/resolve-provider-env-key "anthropic") "ANTHROPIC_API_KEY"))
+    (chk "env-goog" (equal (lc/resolve-provider-env-key "google") "GEMINI_API_KEY"))
+    (chk "env-gem" (equal (lc/resolve-provider-env-key "gemini") "GEMINI_API_KEY"))
+    (chk "env-oai" (equal (lc/resolve-provider-env-key "openai") "OPENAI_API_KEY"))
+    (chk "env-oair" (equal (lc/resolve-provider-env-key "openai-responses") "OPENAI_API_KEY"))
+    (chk "env-resp" (equal (lc/resolve-provider-env-key "responses") "OPENAI_API_KEY"))
+    (chk "env-groq" (equal (lc/resolve-provider-env-key "groq") "GROQ_API_KEY"))
+    (chk "env-or" (equal (lc/resolve-provider-env-key "openrouter") "OPENROUTER_API_KEY"))
+    (chk "env-tog" (equal (lc/resolve-provider-env-key "together") "TOGETHER_API_KEY"))
+    (chk "env-mis" (equal (lc/resolve-provider-env-key "mistral") "MISTRAL_API_KEY"))
+    (chk "env-ds" (equal (lc/resolve-provider-env-key "deepseek") "DEEPSEEK_API_KEY"))
+    (chk "env-oll" (equal (lc/resolve-provider-env-key "ollama") "OLLAMA_API_KEY"))
+    (chk "env-vllm" (equal (lc/resolve-provider-env-key "vllm") "VLLM_API_KEY"))
+    (chk "env-empty" (equal (lc/resolve-provider-env-key "") "OPENAI_API_KEY"))
+    (chk "env-custom" (equal (lc/resolve-provider-env-key "az09-my.prov") "AZ09_MY_PROV_API_KEY"))
+    (chk "env-empty" (equal (lc/resolve-provider-env-key "") "OPENAI_API_KEY"))))
+
+;; Test schema.aln table schemas, row round-trips, short-row defaults, and transaction init/ensure.
+(def- test-schema-rows-and-tables () -> bool !io
+  (let* ((tx0 (st/db-txn-begin (st/db-empty-snap "pit-db") 0 0))
+         (r-init (sch/init-all-tables tx0))
+         (init-ok (match r-init
+                    ((res/Ok p)
+                     (and (cdr p)
+                          (match (sch/ensure-missing-tables (car p))
+                            ((res/Ok p2) (cdr p2))
+                            ((res/Err _) nil))))
+                    ((res/Err _) nil)))
+         (ens-ok (match (sch/ensure-missing-tables tx0)
+                   ((res/Ok p) (cdr p))
+                   ((res/Err _) nil)))
+         (w (sch/make-workerrec 1 "w1" "r1" "actor" "one-for-one" "transient" "deepseek" "deepseek-chat"
+              "running" 2 1000 3 60000 40 "crash" "1000,2000" 3000))
+         (w2 (sch/row->worker (sch/worker->row w)))
+         (tk (sch/make-taskrec 2 "t1" "pay" "queued" "w1" 1 3 9000 "res" 10 20))
+         (tk2 (sch/row->task (sch/task->row tk)))
+         (ml (sch/make-mailrec 3 "a" "b" "top" "body" "pending" 10 0))
+         (ml2 (sch/row->mail (sch/mail->row ml)))
+         (lk (sch/make-lockrec 4 "user:lk" "w1" 7 5000 "meta"))
+         (lk2 (sch/row->lock (sch/lock->row lk)))
+         (nt (sch/make-noterec 5 "ns" "au" "kd" "kn" "ct" 99))
+         (nt2 (sch/row->note (sch/note->row nt)))
+         (ev (sch/make-eventrec 6 55 "act" "kd" "dt"))
+         (ev2 (sch/row->event (sch/event->row ev)))
+         (br (sch/make-branchrevrec 7 "main" 11 22 "[]"))
+         (br2 (sch/row->branchrev (sch/branchrev->row br)))
+         (bm (sch/make-branchmetarec 1 "main" 10 20 "{}"))
+         (bm2 (sch/row->branchmeta (sch/branchmeta->row bm)))
+         ;; Short row (len 1 -> idx >= len hits default) and mismatched DbVal types.
+         (short-row (dbt/make-dbrow 9 (vec (dbt/DbText "wrong"))))
+         (ev-short (sch/row->event short-row))
+         (ev-bad-type (sch/row->event (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "not-int") (dbt/DbInt 99))))))
+    (and
+      (chk "sch-tbl-cnt" (fx= (len (sch/all-table-schemas)) 8))
+      (chk "sch-init" init-ok)
+      (chk "sch-ensure-fresh" ens-ok)
+      (chk "sch-w-rt" (and (fx= (sch/workerrec-pk w2) 1) (equal (sch/workerrec-name w2) "w1")
+                           (fx= (sch/workerrec-updated-ms w2) 3000)))
+      (chk "sch-tk-rt" (and (fx= (sch/taskrec-pk tk2) 2) (equal (sch/taskrec-title tk2) "t1")
+                            (fx= (sch/taskrec-updated-ms tk2) 20)))
+      (chk "sch-ml-rt" (and (fx= (sch/mailrec-pk ml2) 3) (equal (sch/mailrec-topic ml2) "top")))
+      (chk "sch-lk-rt" (and (fx= (sch/lockrec-pk lk2) 4) (fx= (sch/lockrec-epoch lk2) 7)))
+      (chk "sch-nt-rt" (and (fx= (sch/noterec-pk nt2) 5) (equal (sch/noterec-content nt2) "ct")))
+      (chk "sch-ev-rt" (and (fx= (sch/eventrec-pk ev2) 6) (fx= (sch/eventrec-ts-ms ev2) 55)
+                            (equal (sch/eventrec-detail ev2) "dt")))
+      (chk "sch-br-rt" (and (fx= (sch/branchrevrec-pk br2) 7) (fx= (sch/branchrevrec-lsn br2) 11)))
+      (chk "sch-bm-rt" (and (fx= (sch/branchmetarec-pk bm2) 1) (fx= (sch/branchmetarec-next-lsn bm2) 20)))
+      (chk "sch-short-i64" (fx= (sch/eventrec-ts-ms ev-short) 0))
+      (chk "sch-short-str" (equal (sch/eventrec-actor ev-short) ""))
+      (chk "sch-bad-i64" (fx= (sch/eventrec-ts-ms ev-bad-type) 0))
+      (chk "sch-bad-str" (equal (sch/eventrec-actor ev-bad-type) "")))))
+
+;; Test schema.aln failover ladder, lock keys, AIMD streak parser, and restart budget evaluation.
+(def- test-schema-ladder-and-budget () -> bool !io
+  (let* ((lad (sch/parse-provider-ladder ",google/g1,deepseek/d1,google/g1,/bad,bad/,noslash,openai/o1"))
+         (lad-def (sch/parse-provider-ladder "bad,/only,only/"))
+         (f-exact (sch/ladder-find-entry lad "deepseek" "d1"))
+         (f-miss-m (sch/ladder-find-entry lad "deepseek" "wrong"))
+         (f-miss-p (sch/ladder-find-entry lad "wrong" "d1"))
+         (f-prov (sch/ladder-find-by-provider lad "openai"))
+         (f-prov-miss (sch/ladder-find-by-provider lad "nope"))
+         (n1 (sch/ladder-next-entry lad "google" "g1"))
+         (n2 (sch/ladder-next-entry lad "openai" "o1"))
+         (n3 (sch/ladder-next-entry lad "deepseek" "other"))
+         (n4 (sch/ladder-next-entry lad "unknown" "m"))
+         (n5 (sch/ladder-next-entry lad "other-prov" "d1"))
+         (n-empty (sch/ladder-next-entry nil "p" "m"))
+         (w-tmp (sch/make-workerrec 1 "w" "r" "actor" "one" "temporary" "p" "m" "running" 0 0 2 1000 0 "" "" 0))
+         (w-trn (sch/make-workerrec 1 "w" "r" "actor" "one" "transient" "p" "m" "running" 0 0 2 1000 0 "" "" 0))
+         (w-prm (sch/make-workerrec 1 "w" "r" "actor" "one" "permanent" "p" "m" "running" 0 0 2 0 0 "" ",1000,40000,,abc,50000" 0))
+         (w-empty-tok (sch/make-workerrec 1 "w" "r" "actor" "one" "permanent" "p" "m" "running" 0 0 5 1001 0 "" ",,500" 0))
+         (w-esc (sch/make-workerrec 1 "w" "r" "actor" "one" "permanent" "p" "m" "running" 0 0 2 1000 20000 "" "9001,9500" 0))
+         (w-cap (sch/make-workerrec 1 "w" "r" "actor" "one" "permanent" "p" "m" "running" 0 0 5 1000 20000 "" "9500" 0))
+         (w-dbl (sch/make-workerrec 1 "w" "r" "actor" "one" "permanent" "p" "m" "running" 0 0 5 1000 100 "" "9500" 0)))
+    (and
+      ;; Ladder parsing & deduplication.
+      (chk "lad-len" (fx= (len lad) 3))
+      (chk "lad-def" (fx= (len lad-def) 4))
+      (chk "lad-find-ok" (and (not (null f-exact)) (equal (sch/providerentry-model f-exact) "d1")))
+      (chk "lad-find-miss-m" (null f-miss-m))
+      (chk "lad-find-miss-p" (null f-miss-p))
+      (chk "lad-prov-ok" (and (not (null f-prov)) (equal (sch/providerentry-model f-prov) "o1")))
+      (chk "lad-prov-miss" (null f-prov-miss))
+      (chk "lad-next-mid" (equal (sch/providerentry-provider n1) "deepseek"))
+      (chk "lad-next-wrap" (equal (sch/providerentry-provider n2) "google"))
+      (chk "lad-next-by-prov" (equal (sch/providerentry-provider n3) "openai"))
+      (chk "lad-next-unk" (equal (sch/providerentry-provider n4) "google"))
+      (chk "lad-next-mod-only" (equal (sch/providerentry-provider n5) "google"))
+      (chk "lad-next-empty" (equal (sch/providerentry-provider n-empty) "p"))
+      ;; Lock keys & reserved-lock-name-p boundaries (len 4 vs 5, len 8 vs 9).
+      (chk "lkey" (equal (sch/provider-entry-lock-key "deepseek" "deepseek-chat") "aimd:provider:deepseek/deepseek-chat"))
+      (chk "res-aimd-5" (sch/reserved-lock-name-p "aimd:"))
+      (chk "res-aimd-4" (not (sch/reserved-lock-name-p "aimd")))
+      (chk "res-prov-9" (sch/reserved-lock-name-p "provider:"))
+      (chk "res-prov-8" (not (sch/reserved-lock-name-p "provider")))
+      (chk "res-user" (not (sch/reserved-lock-name-p "git:push-long-lock")))
+      ;; parse-aimd-streak boundaries (index 0, empty tail, 0, digits 0/9, bad '/' and ':').
+      (chk "strk-none" (fx= (sch/parse-aimd-streak "123456789") 0))
+      (chk "strk-idx0" (fx= (sch/parse-aimd-streak ":streak=3") 3))
+      (chk "strk-tail" (fx= (sch/parse-aimd-streak "err:streak=") 0))
+      (chk "strk-zero" (fx= (sch/parse-aimd-streak "err:streak=0") 0))
+      (chk "strk-09" (fx= (sch/parse-aimd-streak "err:streak=09") 9))
+      (chk "strk-bad-sl" (fx= (sch/parse-aimd-streak "err:streak=1/") 0))
+      (chk "strk-bad-col" (fx= (sch/parse-aimd-streak "err:streak=1:") 0))
+      ;; eval-restart-budget: temporary/transient/permanent + window cutoff + backoff cap.
+      (match (sch/eval-restart-budget w-tmp "normal" 1000)
+        ((sch/RestartNoop st) (chk "rb-tmp-norm" (equal st "completed")))
+        (_ (chk "rb-tmp-norm" nil)))
+      (match (sch/eval-restart-budget w-tmp "shutdown" 1000)
+        ((sch/RestartNoop st) (chk "rb-tmp-shut" (equal st "completed")))
+        (_ (chk "rb-tmp-shut" nil)))
+      (match (sch/eval-restart-budget w-tmp "crash" 1000)
+        ((sch/RestartNoop st) (chk "rb-tmp-crash" (equal st "failed")))
+        (_ (chk "rb-tmp-crash" nil)))
+      (match (sch/eval-restart-budget w-trn "normal" 1000)
+        ((sch/RestartNoop st) (chk "rb-trn-norm" (equal st "completed")))
+        (_ (chk "rb-trn-norm" nil)))
+      (match (sch/eval-restart-budget w-trn "crash" 1000)
+        ((sch/RestartAllow cnt ws bo csv)
+         (chk "rb-trn-crash" (and (fx= cnt 1) (fx= ws 1000) (fx= bo 20) (equal csv "1000"))))
+        (_ (chk "rb-trn-crash" nil)))
+      ;; win-ms=0 -> defaults to 60000; now=100000 -> cutoff=40000 -> 40000 dropped, 50000 kept + 100000 = cnt 2 == limit 2 (Allow!).
+      (match (sch/eval-restart-budget w-prm "normal" 100000)
+        ((sch/RestartAllow cnt ws bo csv)
+         (chk "rb-prm-cutoff" (and (fx= cnt 2) (fx= ws 50000) (fx= bo 40) (equal csv "50000,100000"))))
+        (_ (chk "rb-prm-cutoff" nil)))
+      ;; cutoff = -1 (now=1000, win=1001): empty CSV tokens give v=-1 (not > -1) and MUST be dropped!
+      (match (sch/eval-restart-budget w-empty-tok "crash" 1000)
+        ((sch/RestartAllow cnt _ _ csv)
+         (chk "rb-empty-tok" (and (fx= cnt 2) (equal csv "500,1000"))))
+        (_ (chk "rb-empty-tok" nil)))
+      ;; Escalate when cnt (3) > limit (2).
+      (match (sch/eval-restart-budget w-esc "crash" 10000)
+        ((sch/RestartEscalate cnt ws csv rsn)
+         (chk "rb-esc" (and (fx= cnt 3) (fx= ws 9001) (equal csv "9001,9500,10000")
+                            (fx>= (string-find rsn "3/2 in 1000ms" 0) 0))))
+        (_ (chk "rb-esc" nil)))
+      ;; Backoff doubling and 30000ms cap.
+      (match (sch/eval-restart-budget w-cap "crash" 10000)
+        ((sch/RestartAllow cnt _ bo _) (chk "rb-cap" (and (fx= cnt 2) (fx= bo 30000))))
+        (_ (chk "rb-cap" nil)))
+      (match (sch/eval-restart-budget w-dbl "crash" 10000)
+        ((sch/RestartAllow cnt _ bo _) (chk "rb-dbl" (and (fx= cnt 2) (fx= bo 200))))
+        (_ (chk "rb-dbl" nil))))))
+
+;; Test core rpc_wire.aln helpers (sanitize-lane-text, parse-rpc-cmd, map-stop-reason, format-micro-usd-num).
+(def- test-rpc-wire-core () -> bool !io
+  (let ((s-ctl (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 10))))
+    (and
+      (chk "wire-san-ok" (equal (wire/sanitize-lane-text (cat "a" s-ctl "bcde") 3 "fb") "abc"))
+      (chk "wire-san-fb" (equal (wire/sanitize-lane-text s-ctl 10 "fb") "fb"))
+      (chk "wire-usd-neg" (equal (wire/format-micro-usd-num -5) "0"))
+      (chk "wire-usd-whole" (equal (wire/format-micro-usd-num 2000000) "2"))
+      (chk "wire-usd-pad5" (equal (wire/format-micro-usd-num 1) "0.000001"))
+      (chk "wire-usd-pad1" (equal (wire/format-micro-usd-num 100000) "0.100000"))
+      (chk "wire-stop-empty" (equal (wire/map-stop-reason "") "stop"))
+      (chk "wire-stop-end" (equal (wire/map-stop-reason "end_turn") "stop"))
+      (chk "wire-stop-len" (equal (wire/map-stop-reason "max_tokens") "length"))
+      (chk "wire-stop-tool" (equal (wire/map-stop-reason "tool_calls") "toolUse"))
+      (chk "wire-stop-abort" (equal (wire/map-stop-reason "aborted") "aborted"))
+      (chk "wire-stop-err" (equal (wire/map-stop-reason "other") "error"))
+      (match (wire/parse-rpc-cmd "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hi\",\"streamingBehavior\":\"steer\"}")
+        ((wire/RpcPrompt id msg beh)
+         (chk "wire-cmd-prompt" (and (equal id "1") (equal msg "hi") (equal beh "steer"))))
+        (_ (chk "wire-cmd-prompt" nil)))
+      (match (wire/parse-rpc-cmd "{bad")
+        ((wire/RpcUnknown _ k _) (chk "wire-cmd-bad" (equal k "parse_error")))
+        (_ (chk "wire-cmd-bad" nil))))))
+
+;; Build string of n copies of byte ch using !strbuf.
+(def- repeat-byte-loop ((ch i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (repeat-byte-loop ch (fx+ i 1) n (strbuf-push-byte! sb ch))))
+
+;; Test newly exported llm_cost helpers: str-lt-p, context window, compaction, thinking JSON, predicates.
+(def- test-llm-cost-new-helpers () -> bool !io
+  (let ((s-cr (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 13))))
+    (and
+      ;; trim-ows & str-lt-p.
+      (chk "trim-ows-ex" (equal (lc/trim-ows " \tabc\t ") "abc"))
+      (chk "lt-empty-a" (lc/str-lt-p "" "a"))
+      (chk "lt-a-empty" (not (lc/str-lt-p "a" "")))
+      (chk "lt-empty-eq" (not (lc/str-lt-p "" "")))
+      (chk "lt-prefix" (lc/str-lt-p "ab" "abc"))
+      (chk "lt-prefix-rev" (not (lc/str-lt-p "abc" "ab")))
+      (chk "lt-eq" (not (lc/str-lt-p "abc" "abc")))
+      (chk "lt-mid-lt" (lc/str-lt-p "aba" "abb"))
+      (chk "lt-mid-gt" (not (lc/str-lt-p "abb" "aba")))
+      ;; model-context-window across all families & o1/o3/o4 len=2 boundary.
+      (chk "cw-ds-prov" (fx= (lc/model-context-window "deepseek" "custom") 1000000))
+      (chk "cw-ds-mod" (fx= (lc/model-context-window "other" "deepseek-chat") 1000000))
+      (chk "cw-goog" (fx= (lc/model-context-window "google" "custom") 1000000))
+      (chk "cw-gem-p" (fx= (lc/model-context-window "gemini" "custom") 1000000))
+      (chk "cw-gem-m" (fx= (lc/model-context-window "other" "gemini-2.5") 1000000))
+      (chk "cw-gpt41" (fx= (lc/model-context-window "other" "gpt-4.1") 1000000))
+      (chk "cw-gpt5" (fx= (lc/model-context-window "other" "gpt-5") 400000))
+      (chk "cw-claude" (fx= (lc/model-context-window "other" "claude-4") 200000))
+      (chk "cw-opus" (fx= (lc/model-context-window "other" "opus") 200000))
+      (chk "cw-sonnet" (fx= (lc/model-context-window "other" "sonnet") 200000))
+      (chk "cw-haiku" (fx= (lc/model-context-window "other" "haiku") 200000))
+      (chk "cw-anth" (fx= (lc/model-context-window "anthropic" "custom") 200000))
+      (chk "cw-o1" (fx= (lc/model-context-window "other" "o1") 200000))
+      (chk "cw-o3" (fx= (lc/model-context-window "other" "o3") 200000))
+      (chk "cw-o4" (fx= (lc/model-context-window "other" "o4") 200000))
+      (chk "cw-slash-o1" (fx= (lc/model-context-window "other" "openai/o1") 200000))
+      (chk "cw-slash-o3" (fx= (lc/model-context-window "other" "openai/o3") 200000))
+      (chk "cw-slash-o4" (fx= (lc/model-context-window "other" "openai/o4") 200000))
+      (chk "cw-short-o" (fx= (lc/model-context-window "other" "o") 128000))
+      (chk "cw-default" (fx= (lc/model-context-window "other" "llama-3") 128000))
+      ;; compaction-token-threshold: pct < headroom (deepseek, gpt-5) and headroom < pct (claude, default).
+      (chk "ct-ds" (fx= (lc/compaction-token-threshold "deepseek" "deepseek-chat") 850000))
+      (chk "ct-gpt5" (fx= (lc/compaction-token-threshold "openai" "gpt-5") 340000))
+      (chk "ct-claude" (fx= (lc/compaction-token-threshold "anthropic" "claude-sonnet-4") 167232))
+      (chk "ct-def" (fx= (lc/compaction-token-threshold "other" "llama") 95232))
+      ;; estimate-msg-chars & estimate-tokens-from-chars.
+      (chk "emc-all" (fx= (lc/estimate-msg-chars "abc" "de" 10 20) 35))
+      (chk "emc-neg" (fx= (lc/estimate-msg-chars "" "" -5 -10) 0))
+      (chk "etc-zero" (fx= (lc/estimate-tokens-from-chars 0 0) 0))
+      (chk "etc-one" (fx= (lc/estimate-tokens-from-chars 1 0) 1))
+      (chk "etc-four" (fx= (lc/estimate-tokens-from-chars 4 0) 1))
+      (chk "etc-mix" (fx= (lc/estimate-tokens-from-chars 5 2) 10))
+      ;; anthropic-thinking-block-json & deepseek-anthropic-thinking-fields.
+      (chk "atb-nosig" (equal (lc/anthropic-thinking-block-json "plan" "") "{\"type\":\"thinking\",\"thinking\":\"plan\"}"))
+      (chk "atb-sig" (equal (lc/anthropic-thinking-block-json "plan" "s1") "{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"s1\"}"))
+      (chk "datf-non-ds" (equal (lc/deepseek-anthropic-thinking-fields "anthropic" "claude" "high") ""))
+      (chk "datf-off" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "off") ",\"thinking\":{\"type\":\"disabled\"}"))
+      (chk "datf-dis" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "disabled") ",\"thinking\":{\"type\":\"disabled\"}"))
+      (chk "datf-low" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "low") ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"}"))
+      (chk "datf-high" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "high") ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"high\"}"))
+      (chk "datf-max" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "max") ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"max\"}"))
+      (chk "datf-def" (equal (lc/deepseek-anthropic-thinking-fields "deepseek" "m" "medium") ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"high\"}"))
+      ;; openai-reasoning-model-p, strip-cr, tool-batch-stop-ok-p, loopback-host-p.
+      (chk "orm-o1" (lc/openai-reasoning-model-p "o1"))
+      (chk "orm-o3" (lc/openai-reasoning-model-p "o3"))
+      (chk "orm-o4" (lc/openai-reasoning-model-p "o4"))
+      (chk "orm-gpt5" (lc/openai-reasoning-model-p "gpt-5"))
+      (chk "orm-codex" (lc/openai-reasoning-model-p "codex"))
+      (chk "orm-short" (not (lc/openai-reasoning-model-p "o")))
+      (chk "orm-gpt4" (not (lc/openai-reasoning-model-p "gpt-4")))
+      (chk "scr-empty" (equal (lc/strip-cr "") ""))
+      (chk "scr-yes" (equal (lc/strip-cr (cat "hi" s-cr)) "hi"))
+      (chk "scr-no" (equal (lc/strip-cr "hi") "hi"))
+      (chk "tbs-anth" (and (lc/tool-batch-stop-ok-p "anthropic" "tool_use") (not (lc/tool-batch-stop-ok-p "anthropic" "stop"))))
+      (chk "tbs-resp" (and (lc/tool-batch-stop-ok-p "openai-responses" "tool_use") (not (lc/tool-batch-stop-ok-p "openai-responses" "stop"))))
+      (chk "tbs-goog" (and (lc/tool-batch-stop-ok-p "google" "STOP") (not (lc/tool-batch-stop-ok-p "google" "MAX_TOKENS"))))
+      (chk "tbs-oai" (and (lc/tool-batch-stop-ok-p "openai" "tool_calls") (lc/tool-batch-stop-ok-p "openai" "function_call") (not (lc/tool-batch-stop-ok-p "openai" "length"))))
+      (chk "tbs-done" t))))
+
+;; Test pure CLI argument parsing and help text formatting (alien_harness.cli).
+(def- test-cli-args () -> bool !io
+  (let* ((o-help (cli/parse-cli-args (list "--help")))
+         (o-h (cli/parse-cli-args (list "-h")))
+         (o-ver (cli/parse-cli-args (list "--version")))
+         (o-v (cli/parse-cli-args (list "-V")))
+         (o-bc (cli/parse-cli-args (list "--bench-cache" "--provider" "deepseek" "--model" "deepseek-flash")))
+         (o-ad (cli/parse-cli-args (list "--api-dialect" "anthropic" "--write-policy" "ask" "--no-prompt-cache")))
+         (o-bw (cli/parse-cli-args (list "--write-policy" "bogus")))
+         (o-bp (cli/parse-cli-args (list "--web-port" "99999"))))
+    (and (chk "cli-help" (equal (cli/cliopts-mode o-help) "help"))
+         (chk "cli-h" (equal (cli/cliopts-mode o-h) "help"))
+         (chk "cli-version" (equal (cli/cliopts-mode o-ver) "version"))
+         (chk "cli-v" (equal (cli/cliopts-mode o-v) "version"))
+         (chk "cli-bc-mode" (equal (cli/cliopts-mode o-bc) "bench-cache"))
+         (chk "cli-bc-prov" (equal (cli/cliopts-provider o-bc) "deepseek"))
+         (chk "cli-bc-model" (equal (cli/cliopts-model o-bc) "deepseek-flash"))
+         (chk "cli-ad" (equal (cli/extopts-api-dialect (cli/cliopts-ext o-ad)) "anthropic"))
+         (chk "cli-wp-ask" (equal (cli/cliopts-write-mode o-ad) "ask"))
+         (chk "cli-npc" (not (cli/extopts-prompt-cache (cli/cliopts-ext o-ad))))
+         (chk "cli-wp-bad" (fx>= (string-find (cli/cliopts-cli-err o-bw) "invalid --write-policy" 0) 0))
+         (chk "cli-port-bad" (fx>= (string-find (cli/cliopts-cli-err o-bp) "invalid --web-port" 0) 0))
+         (chk "cli-opts-done" t))))
+
+;; Standalone entry point running all unit & mutation-killing test suites.
+(def xa-cli-main () -> i64 !io
+  (let ((ok (and (test-model-rates-and-clamp)
+                 (test-cache-rates)
+                 (test-cost-breakdowns)
+                 (test-bps-and-formatting)
+                 (test-embedding-json)
+                 (test-parsers-and-validators)
+                 (test-urls-and-dialects)
+                 (test-llm-cost-new-helpers)
+                 (test-schema-rows-and-tables)
+                 (test-schema-ladder-and-budget)
+                 (test-rpc-wire-core)
+                 (test-cli-args))))
+    (if ok
+      (progn
+        (print "[PASS] pit_unit_test: llm_cost + schema + rpc_wire + cli unit & boundary suites passed")
+        0)
+      1)))

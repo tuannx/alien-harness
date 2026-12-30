@@ -1,0 +1,123 @@
+;;; tests/pit_evidence_test.aln -- Unit, boundary, and micro-benchmark suite for evidence_gate
+;;; Covers every export and branch of src/alien_harness/evidence_gate.aln targeting >= 9000 bps PIT.
+
+(import alien_harness.principles :as pr)
+(import alien_harness.evidence_gate :as eg)
+
+;; Assert condition ok and log failing test name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    t
+    (progn
+      (print-err (cat "[FAIL] " name))
+      nil)))
+
+;; Assert integer equality with diagnostic diff on mismatch.
+(def- chk-i64 ((name str) (got i64) (want i64)) -> bool !io
+  (chk (cat name " got=" (str got) " want=" (str want)) (fx= got want)))
+
+;; True when haystack contains needle.
+(def- has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Test claim-vs-evidence auditing across verified, inferred, ungrounded, and empty inputs.
+(def- test-audit-claims () -> bool !io
+  (let* ((ev "  PASS src/main.aln exit 0 hit=93% 12ms  ")
+         (a-ok (eg/audit-claims-against-evidence
+                 "Tests PASS.\nChecked src/main.aln.\nLatency 12ms, exit 0." ev))
+         (a-mix (eg/audit-claims-against-evidence
+                  "Intro prose only.\nHit 93% PASS.\n[inference] likely 5ms gain.\nFabricated 99% PASS.\nMissing src/ghost.aln." ev))
+         (a-empty-ev (eg/audit-claims-against-evidence "Exit 0 PASS." "   "))
+         (a-no-claims (eg/audit-claims-against-evidence "\n\nJust narrative text.\n" ev))
+         (a-inf-lbl (eg/audit-claims-against-evidence "inferred: 42% faster\ninference: 7ms ok" ""))
+         (a-tail (eg/audit-claims-against-evidence "verified src/main.aln." (cat ev " verified")))
+         (a-kw (eg/audit-claims-against-evidence
+                 "passed ok\nfixed\ngreen\na.py\nb.ts\nc.rs\nd.go\ne.md\nf.json"
+                 "passed ok fixed green a.py b.ts c.rs d.go e.md f.json"))
+         (a-ws (eg/audit-claims-against-evidence "  \tPASS src/main.aln\r\n" "\tpass src/main.aln\n"))
+         (a-dash (eg/audit-claims-against-evidence "foo-bar_12- ok" "foo-bar_12 ok")))
+    (and
+      (chk-i64 "ok-ver" (eg/evidenceaudit-verified a-ok) 3)
+      (chk-i64 "ok-inf" (eg/evidenceaudit-inferred a-ok) 0)
+      (chk-i64 "ok-ung" (eg/evidenceaudit-ungrounded a-ok) 0)
+      (chk-i64 "ok-bps" (eg/evidenceaudit-score-bps a-ok) 10000)
+      (chk "ok-bad-nil" (null (eg/evidenceaudit-ungrounded-lines a-ok)))
+      (chk-i64 "mix-ver" (eg/evidenceaudit-verified a-mix) 1)
+      (chk-i64 "mix-inf" (eg/evidenceaudit-inferred a-mix) 1)
+      (chk-i64 "mix-ung" (eg/evidenceaudit-ungrounded a-mix) 2)
+      (chk-i64 "mix-bps" (eg/evidenceaudit-score-bps a-mix) 5000)
+      (chk-i64 "mix-bad-len" (len (eg/evidenceaudit-ungrounded-lines a-mix)) 2)
+      (chk "mix-bad-0" (equal (car (eg/evidenceaudit-ungrounded-lines a-mix)) "fabricated 99% pass."))
+      (chk "mix-bad-1" (equal (car (cdr (eg/evidenceaudit-ungrounded-lines a-mix))) "missing src/ghost.aln."))
+      (chk-i64 "empty-ev-ung" (eg/evidenceaudit-ungrounded a-empty-ev) 1)
+      (chk-i64 "empty-ev-bps" (eg/evidenceaudit-score-bps a-empty-ev) 0)
+      (chk-i64 "noclaim-ver" (eg/evidenceaudit-verified a-no-claims) 0)
+      (chk-i64 "noclaim-bps" (eg/evidenceaudit-score-bps a-no-claims) 10000)
+      (chk-i64 "inf-lbl-cnt" (eg/evidenceaudit-inferred a-inf-lbl) 2)
+      (chk-i64 "inf-lbl-bps" (eg/evidenceaudit-score-bps a-inf-lbl) 10000)
+      (chk-i64 "tail-ver" (eg/evidenceaudit-verified a-tail) 1)
+      (chk-i64 "kw-ver" (eg/evidenceaudit-verified a-kw) 9)
+      (chk-i64 "ws-ver" (eg/evidenceaudit-verified a-ws) 1)
+      (chk-i64 "dash-ver" (eg/evidenceaudit-verified a-dash) 1))))
+
+;; Test MCP resource JSON, drift detection, and compact prefix-stable principles block.
+(def- test-resource-drift-and-compact () -> bool !io
+  (let* ((ver (pr/PRINCIPLES-VERSION))
+         (h (pr/principles-canonical-hash))
+         (resj (eg/format-principles-resource-json))
+         (resj2 (eg/format-principles-resource-json))
+         (cmp (eg/compact-principles-block))
+         (cmp2 (eg/compact-principles-block))
+         (full (pr/format-principles-system-block)))
+    (and
+      (chk "res-stable" (equal resj resj2))
+      (chk "res-uri" (has-p resj "\"uri\":\"principles://core\""))
+      (chk "res-ver" (has-p resj (cat "\"version\":\"" ver "\"")))
+      (chk "res-hash" (has-p resj (cat "\"hash\":\"" h "\"")))
+      (chk "res-inv-first" (has-p resj "\"invariants\":[\"WHY-first\","))
+      (chk "res-inv-last" (has-p resj "\"Report:Done/Next/Blocked\"]"))
+      (chk "drift-same" (not (eg/detect-principles-drift-p ver h (cat " " ver " ") (cat " " h " "))))
+      (chk "drift-ver" (eg/detect-principles-drift-p "1.0.0" h "2.0.0" h))
+      (chk "drift-hash" (eg/detect-principles-drift-p ver h ver "0000000000000000"))
+      (chk "drift-ev-empty" (eg/detect-principles-drift-p "  " h ver h))
+      (chk "drift-eh-empty" (eg/detect-principles-drift-p ver "" ver h))
+      (chk "drift-ov-empty" (eg/detect-principles-drift-p ver h "" h))
+      (chk "drift-oh-empty" (eg/detect-principles-drift-p ver h ver "  "))
+      (chk "cmp-stable" (equal cmp cmp2))
+      (chk "cmp-hdr" (has-p cmp (cat "[CP v" ver " hash=" h "]")))
+      (chk "cmp-all" (and (has-p cmp "WHY-first")
+                          (has-p cmp "Evidence-first")
+                          (has-p cmp "owner-gate")
+                          (has-p cmp "Filter:actor+content+context")
+                          (has-p cmp "I*C/E")
+                          (has-p cmp "Done/Next/Blocked")
+                          (has-p cmp "[/CP]")))
+      (chk "cmp-shorter-55pct" (fx< (fx* (len cmp) 100) (fx* (len full) 45))))))
+
+;; Micro-benchmark loop for claim auditing, resource JSON, and compact header emission.
+(def- bench-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (eg/audit-claims-against-evidence
+                "PASS src/main.aln 93% exit 0\n[inference] ~5ms\nFake 99%"
+                "PASS src/main.aln 93% exit 0"))
+           (c (eg/compact-principles-block))
+           (r (eg/format-principles-resource-json))
+           (d (eg/detect-principles-drift-p "1.0.0" "abc" "1.0.0" "abc"))
+           (ok (and (fx= (eg/evidenceaudit-score-bps a) 6666)
+                    (fx> (len c) 0) (fx> (len r) 0) (not d))))
+      (bench-loop (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Standalone entry point running unit, boundary, and benchmark checks.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok (and (test-audit-claims) (test-resource-drift-and-compact)))
+         (t0 (sys-time-ns))
+         (hits (bench-loop 0 500 0))
+         (us (fx/ (fx- (sys-time-ns) t0) 1000))
+         (ms (fx/ us 1000)))
+    (print (cat "[BENCH] pit_evidence_test 500x hits=" (str hits) "/500 elapsed=" (str ms) " ms (" (str us) " us)"))
+    (if (and ok (fx= hits 500))
+      (progn
+        (print "[PASS] pit_evidence_test: evidence_gate unit & boundary suites passed")
+        0)
+      1)))

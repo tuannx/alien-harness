@@ -1,0 +1,638 @@
+;;; tests/pit_intel_test.aln -- Unit, boundary, and benchmark suite for repo_map and patch_engine
+;;; Verifies every export and branch under -O2 and --gc-size 65536.
+
+(import result :as res)
+(import alien_harness.repo_map :as rm)
+(import alien_harness.patch_engine :as pe)
+
+;; Assert condition ok and log failing case name to stderr on mismatch.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    t
+    (progn
+      (print-err (cat "[FAIL] " name))
+      nil)))
+
+;; Assert string contains substring sub-s.
+(def- chk-has ((name str) (s str) (sub-s str)) -> bool !io
+  (chk (cat name " got=" s) (fx>= (string-find s sub-s 0) 0)))
+
+;; Assert Result is Ok and matches expected string.
+(def- chk-ok-str ((name str) (r (res/Result str str)) (want str)) -> bool !io
+  (match r
+    ((res/Err e) (chk (cat name " err=" e) nil))
+    ((res/Ok v) (chk (cat name " got=" v) (equal v want)))))
+
+;; Assert Result is Err and error contains substring.
+(def- chk-err-has ((name str) (r (res/Result str str)) (sub-s str)) -> bool !io
+  (match r
+    ((res/Ok v) (chk (cat name " expected Err got=" v) nil))
+    ((res/Err e) (chk-has name e sub-s))))
+
+;; Build a repeated string of length times * len(piece) using !strbuf.
+(def- repeat-n ((piece str) (times i64) (sb !strbuf)) -> str
+  (if (fx<= times 0)
+    (strbuf-to-str sb)
+    (repeat-n piece (fx- times 1) (strbuf-push-str! sb piece))))
+
+;; Build a string containing a single NUL byte for path validation testing.
+(def- make-nul-path () -> str
+  (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-new 8) "src/"))
+         ((s2 !strbuf) (strbuf-push-byte! s1 0))
+         ((s3 !strbuf) (strbuf-push-str! s2 "a.aln")))
+    (strbuf-to-str s3)))
+
+;; Test detect-lang across all supported extensions, case folding, and path edge cases.
+(def- test-detect-lang () -> bool !io
+  (and
+    (chk "lang-aln" (eq (rm/detect-lang "src/foo.aln") 'aln))
+    (chk "lang-dotfile-aln" (eq (rm/detect-lang ".aln") 'aln))
+    (chk "lang-dot-in-dir-py" (eq (rm/detect-lang "a/.py") 'py))
+    (chk "lang-dot-before-slash" (eq (rm/detect-lang "a./b") 'unknown))
+    (chk "lang-slash-dot" (eq (rm/detect-lang "a/.") 'unknown))
+    (chk "lang-als" (eq (rm/detect-lang "src/foo.ALS") 'als))
+    (chk "lang-kt" (eq (rm/detect-lang "App.kt") 'kt))
+    (chk "lang-java" (eq (rm/detect-lang "Main.java") 'java))
+    (chk "lang-ts" (eq (rm/detect-lang "a/b.ts") 'ts))
+    (chk "lang-tsx" (eq (rm/detect-lang "a/b.tsx") 'tsx))
+    (chk "lang-js" (eq (rm/detect-lang "a/b.js") 'js))
+    (chk "lang-jsx" (eq (rm/detect-lang "a/b.jsx") 'jsx))
+    (chk "lang-py" (eq (rm/detect-lang "mod.py") 'py))
+    (chk "lang-rs" (eq (rm/detect-lang "lib.rs") 'rs))
+    (chk "lang-go" (eq (rm/detect-lang "srv.go") 'go))
+    (chk "lang-c" (eq (rm/detect-lang "x.c") 'c))
+    (chk "lang-h" (eq (rm/detect-lang "x.h") 'h))
+    (chk "lang-no-ext" (eq (rm/detect-lang "Makefile") 'unknown))
+    (chk "lang-dot-in-dir" (eq (rm/detect-lang ".git/HEAD") 'unknown))
+    (chk "lang-trailing-dot" (eq (rm/detect-lang "foo.") 'unknown))
+    (chk "lang-empty" (eq (rm/detect-lang "") 'unknown))
+    (chk "lang-unknown-ext" (eq (rm/detect-lang "README.md") 'unknown))))
+
+;; Check whether extracted symbol list contains matching (kind, name, line).
+(def- has-sym-p ((syms (list rm/RepoSymbol)) (kind str) (name str) (line i64)) -> bool
+  (if (null syms)
+    nil
+    (let ((s (car syms)))
+      (if (and (equal (rm/reposymbol-kind s) kind)
+               (equal (rm/reposymbol-name s) name)
+               (fx= (rm/reposymbol-line s) line))
+        t
+        (has-sym-p (cdr syms) kind name line)))))
+
+;; Build a synthetic file containing n aln def lines.
+(def- build-many-defs ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((ln (cat "(def f" (number-to-string i) " () -> i64 " (number-to-string i) ")\n")))
+      (build-many-defs (fx+ i 1) n (strbuf-push-str! sb ln)))))
+
+;; Test extract-file-symbols across all languages, comments, CRLF, huge line, and cap.
+(def- test-extract-symbols () -> bool !io
+  (let* ((aln-src ";; comment (def fake)\r\n(module demo.core\r\n(struct Item (x i64))\n(data Kind (A) (B))\n(def- helper ((x i64)) -> i64 x)\n(def (poly-fn a) ((x a)) -> a x)\n")
+         (aln-syms (rm/extract-file-symbols "a.aln" aln-src))
+         (kt-src "// class Fake\n/* class Fake2 */\npublic data class User(val id: Int)\nsealed interface Repo\nobject Boot\nprivate suspend fun loadUser(): User {\n}\nenum class Role { A }\n")
+         (kt-syms (rm/extract-file-symbols "User.kt" kt-src))
+         (ts-src "// function fake()\nexport const API_URL = 'x';\nexport default async function fetchData() {}\nclass Client {}\ninterface Config {}\n")
+         (ts-syms (rm/extract-file-symbols "api.ts" ts-src))
+         (py-src "# def fake():\nclass Engine:\n  async def run(self):\n    pass\ndef helper():\n  return 1\n")
+         (py-syms (rm/extract-file-symbols "eng.py" py-src))
+         (rs-src "pub fn init() {}\npub(crate) async fn serve() {}\nstruct State {}\nenum Msg { Ok }\ntrait Handler {}\n")
+         (rs-syms (rm/extract-file-symbols "lib.rs" rs-src))
+         (go-src "type Server struct{}\nfunc NewServer() *Server {}\nfunc (s *Server) Start() {}\n")
+         (go-syms (rm/extract-file-symbols "srv.go" go-src))
+         (huge-line (cat "(def huge-sym () -> str \"" (repeat-n "x" 102400 (strbuf-new 102500)) "\")"))
+         (huge-syms (rm/extract-file-symbols "huge.aln" huge-line))
+         (many-syms (rm/extract-file-symbols "many.aln" (build-many-defs 0 300 (strbuf-new 8192)))))
+    (and
+      (chk "aln-count" (fx= (length aln-syms) 5))
+      (chk "aln-mod" (has-sym-p aln-syms "module" "demo.core" 2))
+      (chk "aln-struct" (has-sym-p aln-syms "struct" "Item" 3))
+      (chk "aln-data" (has-sym-p aln-syms "data" "Kind" 4))
+      (chk "aln-def-" (has-sym-p aln-syms "def-" "helper" 5))
+      (chk "aln-poly" (has-sym-p aln-syms "def" "poly-fn" 6))
+      (chk "kt-count" (fx= (length kt-syms) 5))
+      (chk "kt-class" (has-sym-p kt-syms "class" "User" 3))
+      (chk "kt-iface" (has-sym-p kt-syms "interface" "Repo" 4))
+      (chk "kt-obj" (has-sym-p kt-syms "object" "Boot" 5))
+      (chk "kt-fun" (has-sym-p kt-syms "fun" "loadUser" 6))
+      (chk "kt-enum" (has-sym-p kt-syms "class" "Role" 8))
+      (chk "ts-count" (fx= (length ts-syms) 4))
+      (chk "ts-export-const" (has-sym-p ts-syms "export const" "API_URL" 2))
+      (chk "ts-fn" (has-sym-p ts-syms "function" "fetchData" 3))
+      (chk "ts-class" (has-sym-p ts-syms "class" "Client" 4))
+      (chk "ts-iface" (has-sym-p ts-syms "interface" "Config" 5))
+      (chk "py-count" (fx= (length py-syms) 3))
+      (chk "py-class" (has-sym-p py-syms "class" "Engine" 2))
+      (chk "py-async-def" (has-sym-p py-syms "def" "run" 3))
+      (chk "py-def" (has-sym-p py-syms "def" "helper" 5))
+      (chk "rs-count" (fx= (length rs-syms) 5))
+      (chk "rs-fn" (has-sym-p rs-syms "fn" "init" 1))
+      (chk "rs-pub-crate-fn" (has-sym-p rs-syms "fn" "serve" 2))
+      (chk "rs-struct" (has-sym-p rs-syms "struct" "State" 3))
+      (chk "rs-enum" (has-sym-p rs-syms "enum" "Msg" 4))
+      (chk "rs-trait" (has-sym-p rs-syms "trait" "Handler" 5))
+      (chk "go-count" (fx= (length go-syms) 3))
+      (chk "go-type" (has-sym-p go-syms "type" "Server" 1))
+      (chk "go-func" (has-sym-p go-syms "func" "NewServer" 2))
+      (chk "go-method" (has-sym-p go-syms "func" "Start" 3))
+      (chk "c-empty" (null (rm/extract-file-symbols "a.c" "int main() {}")))
+      (chk "unknown-empty" (null (rm/extract-file-symbols "a.txt" "def x():")))
+      (chk "content-empty" (null (rm/extract-file-symbols "a.py" "")))
+      (chk "huge-100k-count" (fx= (length huge-syms) 1))
+      (chk "huge-100k-name" (has-sym-p huge-syms "def" "huge-sym" 1))
+      (chk "huge-sig-capped" (fx<= (len (rm/reposymbol-sig (car huge-syms))) 120))
+      (chk "many-syms-capped" (fx= (length many-syms) 256)))))
+
+;; Test symbol extraction edge cases: char classes, caps, modifiers, comments, EOF, sig trim.
+(def- test-extract-edge-cases () -> bool !io
+  (let* ((sig120 (cat "def " (repeat-n "a" 116 (strbuf-new 120))))
+         (sig121 (cat sig120 "b"))
+         (long-ln (cat "(def f-long () -> str \"" (repeat-n "z" 520 (strbuf-new 530)) "\")\n"))
+         (aln-e (cat "   \n;\n; (def fake-cmt () 1)\nxdef fake-nopen ()\n()\n(let x 1)\n(def )\n(def (\n"
+                     "(def *star () 1)\n(def a-09Z () 1)\n(module )\n(module a-b.c\n"))
+         (aln-es (rm/extract-file-symbols "e.als" aln-e))
+         (kt-e (cat " \n/\n// class Fake1\n/* class Fake2\n* class Fake3\npublic {}\nval x = 1\n"
+                    "public private protected internal abstract final open sealed class D8\n"
+                    "public private protected internal abstract final open sealed data class D9\n"))
+         (kt-es (rm/extract-file-symbols "E.kt" kt-e))
+         (ts-e (cat "export {}\nexport default async declare abstract class C5\n"
+                    "export default async declare abstract async class C6\n"
+                    "export default async declare abstract async declare function F7\n"))
+         (ts-es (rm/extract-file-symbols "e.ts" ts-e))
+         (py-e "async :\ndef AZaz09():\n  pass\ndef ab():\n  pass\n")
+         (py-es (rm/extract-file-symbols "e.py" py-e))
+         (rs-e (cat "pub \npub fn plain() {}\npub(in (crate)) fn nested() {}\n"
+                    "pub const unsafe async const unsafe fn r6() {}\n"
+                    "pub const unsafe async const unsafe async fn r7() {}\n"))
+         (rs-es (rm/extract-file-symbols "e.rs" rs-e))
+         (go-e "func \nfunc (s *Srv\nfunc Top() {}\n")
+         (go-es (rm/extract-file-symbols "e.go" go-e))
+         (trim-es (rm/extract-file-symbols "t.py" "def f(): \t \r\n"))
+         (no-nl-es (rm/extract-file-symbols "n.py" "def ab"))
+         (s120 (rm/extract-file-symbols "s120.py" sig120))
+         (s121 (rm/extract-file-symbols "s121.py" sig121))
+         (s512 (rm/extract-file-symbols "s512.aln" long-ln))
+         (far-ln (cat "(def" (repeat-n " " 512 (strbuf-new 520)) " far-sym)"))
+         (s-far (rm/extract-file-symbols "far.aln" far-ln)))
+    (and
+      (chk "aln-e-star" (has-sym-p aln-es "def" "star" 9))
+      (chk "aln-e-09Z" (has-sym-p aln-es "def" "a-09Z" 10))
+      (chk "aln-e-mod-dash-eof" (has-sym-p aln-es "module" "a-b.c" 12))
+      (chk "aln-e-count" (fx= (length aln-es) 3))
+      (chk "kt-e-d8" (has-sym-p kt-es "class" "D8" 8))
+      (chk "kt-e-d9-skip" (not (has-sym-p kt-es "class" "D9" 9)))
+      (chk "kt-e-count" (fx= (length kt-es) 1))
+      (chk "ts-e-c5" (has-sym-p ts-es "class" "C5" 2))
+      (chk "ts-e-c6" (has-sym-p ts-es "class" "C6" 3))
+      (chk "ts-e-f7-skip" (not (has-sym-p ts-es "function" "F7" 4)))
+      (chk "py-e-az" (has-sym-p py-es "def" "AZaz09" 2))
+      (chk "py-e-ab" (has-sym-p py-es "def" "ab" 4))
+      (chk "py-e-count" (fx= (length py-es) 2))
+      (chk "rs-e-plain" (has-sym-p rs-es "fn" "plain" 2))
+      (chk "rs-e-nested" (has-sym-p rs-es "fn" "nested" 3))
+      (chk "rs-e-r6" (has-sym-p rs-es "fn" "r6" 4))
+      (chk "rs-e-r7-skip" (not (has-sym-p rs-es "fn" "r7" 5)))
+      (chk "go-e-top" (has-sym-p go-es "func" "Top" 3))
+      (chk "go-e-count" (fx= (length go-es) 1))
+      (chk "trim-sig-exact" (equal (rm/reposymbol-sig (car trim-es)) "def f():"))
+      (chk "no-nl-name" (equal (rm/reposymbol-name (car no-nl-es)) "ab"))
+      (chk "sig-120-exact" (fx= (len (rm/reposymbol-sig (car s120))) 120))
+      (chk "sig-121-capped" (fx= (len (rm/reposymbol-sig (car s121))) 120))
+      (chk "sig-512-line" (has-sym-p s512 "def" "f-long" 1))
+      (chk "sig-past-512-skip" (null s-far))
+      (chk "h-empty" (null (rm/extract-file-symbols "a.h" "int x;"))))))
+
+;; Test exact reference lengths (1, 2, 128, 129), .als hyphen refs, ties, format exact bounds.
+(def- test-rank-and-format-edges () -> bool !io
+  (let* ((n128 (repeat-n "a" 128 (strbuf-new 128)))
+         (n129 (cat n128 "b"))
+         (f-lens (rm/make-repofile "len.py"
+                   (cat "def x():\n  return x()\n"
+                        "def ab():\n  return ab()\n"
+                        "def " n128 "():\n  return " n128 "()\n"
+                        "def " n129 "():\n  return " n129 "()\n")))
+         (rl (rm/rank-repo-symbols (list f-lens) 10))
+         (f-als (rm/make-repofile "mod.als" "(def my-op () (my-op))\n"))
+         (ra (rm/rank-repo-symbols (list f-als) 5))
+         (f-tie1 (rm/make-repofile "ab.py" "def t1():\n  pass\n"))
+         (f-tie2 (rm/make-repofile "a.py" "def t2():\n  pass\ndef t3():\n  pass\n"))
+         (f-tie3 (rm/make-repofile "b.py" "def t0():\n  pass\n"))
+         (f-tie4 (rm/make-repofile "a.ts" "function z1() {}\n"))
+         (f-tie5 (rm/make-repofile "a.tsx" "function z2() {}\n"))
+         (rt (rm/rank-repo-symbols (list f-tie3 f-tie5 f-tie1 f-tie2 f-tie4) 10))
+         (f-lines (rm/make-repofile "ln.py" "def l1():\n  pass\ndef l2():\n  pass\ndef l3():\n  pass\n"))
+         (rln (rm/rank-repo-symbols (list f-lines) 10))
+         (r-pfx (rm/rank-repo-symbols (list f-tie4 f-tie5) 5))
+         (rs16 (list (rm/make-rankedsymbol (rm/make-reposymbol "a.py" 'py "def" "f123" 1 "") 1)))
+         (rs-big (list (rm/make-rankedsymbol (rm/make-reposymbol "a.py" 'py "def" "longname" 1 "") 1)))
+         (fm-exact (rm/format-repo-map rs16 4))
+         (fm-under (rm/format-repo-map rs16 3))
+         (fm-256 (rm/format-repo-map rs-big 64)))
+    (and
+      (chk "ref-128-2" (fx= (rm/rankedsymbol-refs (car rl)) 2))
+      (chk "ref-ab-2" (fx= (rm/rankedsymbol-refs (car (cdr rl))) 2))
+      (chk "ref-129-0" (fx= (rm/rankedsymbol-refs (car (cdr (cdr rl)))) 0))
+      (chk "ref-1char-0" (fx= (rm/rankedsymbol-refs (car (cdr (cdr (cdr rl))))) 0))
+      (chk "als-dash-ref" (fx= (rm/rankedsymbol-refs (car ra)) 2))
+      (chk "tie-order-a-ab-b"
+           (and (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car rt))) "a.py")
+                (fx= (rm/reposymbol-line (rm/rankedsymbol-sym (car rt))) 1)
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr rt)))) "a.py")
+                (fx= (rm/reposymbol-line (rm/rankedsymbol-sym (car (cdr rt)))) 3)
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr (cdr rt))))) "a.ts")
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr (cdr (cdr rt)))))) "a.tsx")
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr (cdr (cdr (cdr rt))))))) "ab.py")
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr (cdr (cdr (cdr (cdr rt)))))))) "b.py")))
+      (chk "tie-lines-135"
+           (and (fx= (rm/reposymbol-line (rm/rankedsymbol-sym (car rln))) 1)
+                (fx= (rm/reposymbol-line (rm/rankedsymbol-sym (car (cdr rln)))) 3)
+                (fx= (rm/reposymbol-line (rm/rankedsymbol-sym (car (cdr (cdr rln))))) 5)))
+      (chk "tie-pfx-2"
+           (and (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car r-pfx))) "a.ts")
+                (equal (rm/reposymbol-path (rm/rankedsymbol-sym (car (cdr r-pfx)))) "a.tsx")))
+      (chk "fmt-exact-16B" (equal fm-exact "a.py:1 def f123\n"))
+      (chk "fmt-under-12B" (equal fm-under ""))
+      (chk "fmt-256B-cap" (equal fm-256 "a.py:1 def longname\n")))))
+
+;; Test exact fuzzy-score-path formula values, boundary clamps, and subsequence scoring.
+(def- test-fuzzy-exact () -> bool !io
+  (let* ((cand "src/alien_harness/repo_map.aln")
+         (long-base (cat "d/" (repeat-n "x" 25 (strbuf-new 40)) "needle.aln"))
+         (long-path (cat (repeat-n "d" 45 (strbuf-new 120)) "/needle/z.aln"))
+         (very-long-base (cat "d/" (repeat-n "x" 30 (strbuf-new 50)) "q.aln"))
+         (very-long-path (cat (repeat-n "d" 50 (strbuf-new 120)) "/q/" (repeat-n "y" 50 (strbuf-new 60))))
+         (late-subseq (cat (repeat-n "x" 30 (strbuf-new 40)) "a_b"))
+         (streak-subseq "a_b_c_d_e_f_g_h_i_j_k_l_m_n_o_p_q_r_s_t_u_v"))
+    (and
+      (chk "fz-ex-full" (fx= (rm/fuzzy-score-path cand cand) 1000))
+      (chk "fz-ex-base" (fx= (rm/fuzzy-score-path "repo_map.aln" cand) 950))
+      (chk "fz-ex-fpref" (fx= (rm/fuzzy-score-path "src/al" cand) 828))
+      (chk "fz-ex-bpref" (fx= (rm/fuzzy-score-path "repo" cand) 780))
+      (chk "fz-ex-bsub" (fx= (rm/fuzzy-score-path "_map" cand) 636))
+      (chk "fz-ex-bsub-cap20" (fx= (rm/fuzzy-score-path "needle" long-base) 600))
+      (chk "fz-ex-bsub-floor" (fx= (rm/fuzzy-score-path "q" very-long-base) 600))
+      (chk "fz-ex-fsub" (fx= (rm/fuzzy-score-path "harness" cand) 427))
+      (chk "fz-ex-fsub-cap40" (fx= (rm/fuzzy-score-path "needle" long-path) 400))
+      (chk "fz-ex-fsub-floor" (fx= (rm/fuzzy-score-path "q" very-long-path) 400))
+      (chk "fz-ex-subseq-srmap" (fx= (rm/fuzzy-score-path "srmap" cand) 223))
+      (chk "fz-ex-subseq-nobnd" (fx= (rm/fuzzy-score-path "ah" "zzaxxzzh") 138))
+      (chk "fz-ex-subseq-late" (fx= (rm/fuzzy-score-path "ab" late-subseq) 176))
+      (chk "fz-ex-subseq-max" (fx= (rm/fuzzy-score-path "abcdefghijklmnopqrstuv" streak-subseq) 399))
+      (chk "fz-ex-subseq-base-nopref" (fx= (rm/fuzzy-score-path "am" "a/z_m") 188))
+      (chk "fz-ex-subseq-dot" (fx= (rm/fuzzy-score-path "x.y" "ax.zy") 204))
+      (chk "fz-ex-subseq-dash" (fx= (rm/fuzzy-score-path "x-y" "ax-zy") 204))
+      (chk "fz-ex-subseq-slash" (fx= (rm/fuzzy-score-path "xy" "ax/zy") 159))
+      (chk "fz-ex-fpref-near-cap" (fx= (rm/fuzzy-score-path (repeat-n "a" 199 (strbuf-new 200)) (cat (repeat-n "a" 199 (strbuf-new 200)) "b")) 939))
+      (chk "fz-ex-bpref-near-cap" (fx= (rm/fuzzy-score-path (repeat-n "a" 180 (strbuf-new 181)) (cat "d/" (repeat-n "a" 180 (strbuf-new 181)) "b")) 899))
+      (chk "fz-ex-bsub-20" (fx= (rm/fuzzy-score-path "needle" (cat "d/" (repeat-n "x" 20 (strbuf-new 30)) "needle")) 607))
+      (chk "fz-ex-bsub-21-diff" (fx= (rm/fuzzy-score-path "abcdefghij" (cat "d/" (repeat-n "x" 21 (strbuf-new 40)) "abcdefghij")) 618))
+      (chk "fz-ex-fsub-40" (fx= (rm/fuzzy-score-path "needle" (cat (repeat-n "x" 40 (strbuf-new 60)) "needle/z")) 400))
+      (chk "fz-ex-fsub-42-diff" (fx= (rm/fuzzy-score-path (repeat-n "n" 20 (strbuf-new 24)) (cat (repeat-n "x" 42 (strbuf-new 72)) (repeat-n "n" 20 (strbuf-new 24)) "/zzzzzzzz")) 405))
+      (chk "fz-ex-nobase-sub" (fx= (rm/fuzzy-score-path "b" "axb") 638))
+      (chk "fz-ex-subseq-fp24" (fx= (rm/fuzzy-score-path "ab" (cat (repeat-n "x" 24 (strbuf-new 30)) "a_b")) 176))
+      (chk "fz-ex-subseq-fp25" (fx= (rm/fuzzy-score-path "ab" (cat (repeat-n "x" 25 (strbuf-new 32)) "a_b")) 176)))))
+
+;; Test rank-repo-symbols, deterministic tie-breaks, format-repo-map budget, and fuzzy-score-path.
+(def- test-rank-format-fuzzy () -> bool !io
+  (let* ((f1 (rm/make-repofile "src/alpha.py" "def zebra():\n  return 1\ndef beta():\n  return zebra()\n"))
+         (f2 (rm/make-repofile "src/beta.py" "def alpha():\n  return 1\ndef run():\n  return alpha() + beta() + beta()\n"))
+         (f3 (rm/make-repofile "src/aln_mod.aln" "(def core-fn () -> i64 (core-fn))\n"))
+         (ranked (rm/rank-repo-symbols (list f1 f2 f3) 10))
+         (top1 (car ranked))
+         (top1-name (rm/reposymbol-name (rm/rankedsymbol-sym top1)))
+         (limited (rm/rank-repo-symbols (list f1 f2 f3) 2))
+         (m-zero (rm/format-repo-map ranked 0))
+         (m-neg (rm/format-repo-map ranked -5))
+         (m-small (rm/format-repo-map ranked 12))
+         (m-full (rm/format-repo-map ranked 500))
+         (m-full2 (rm/format-repo-map ranked 500))
+         (m-huge (rm/format-repo-map ranked 99999999))
+         (s-exact (rm/fuzzy-score-path "src/repo_map.aln" "src/repo_map.aln"))
+         (s-base (rm/fuzzy-score-path "repo_map.aln" "src/alien_harness/repo_map.aln"))
+         (s-fpref (rm/fuzzy-score-path "src/al" "src/alien_harness/repo_map.aln"))
+         (s-bpref (rm/fuzzy-score-path "repo" "src/alien_harness/repo_map.aln"))
+         (s-bsub (rm/fuzzy-score-path "_map" "src/alien_harness/repo_map.aln"))
+         (s-fsub (rm/fuzzy-score-path "harness" "src/alien_harness/repo_map.aln"))
+         (s-subseq (rm/fuzzy-score-path "srmap" "src/alien_harness/repo_map.aln"))
+         (s-miss (rm/fuzzy-score-path "zzz" "src/alien_harness/repo_map.aln")))
+    (and
+      (chk "rank-empty" (null (rm/rank-repo-symbols nil 10)))
+      (chk "rank-zero-max" (null (rm/rank-repo-symbols (list f1) 0)))
+      (chk "rank-no-syms" (null (rm/rank-repo-symbols (list (rm/make-repofile "a.txt" "hi")) 5)))
+      (chk "rank-limit" (fx= (length limited) 2))
+      (chk "rank-top-beta" (equal top1-name "beta"))
+      (chk "rank-beta-refs" (fx= (rm/rankedsymbol-refs top1) 3))
+      (chk "rank-tie-det"
+           (let ((tie-r (rm/rank-repo-symbols
+                          (list (rm/make-repofile "b.py" "def x1():\n  pass\n")
+                                (rm/make-repofile "a.py" "def x2():\n  pass\ndef x0():\n  pass\n"))
+                          5)))
+             (and (equal (rm/reposymbol-name (rm/rankedsymbol-sym (car tie-r))) "x2")
+                  (equal (rm/reposymbol-name (rm/rankedsymbol-sym (car (cdr tie-r)))) "x0")
+                  (equal (rm/reposymbol-name (rm/rankedsymbol-sym (car (cdr (cdr tie-r))))) "x1"))))
+      (chk "fmt-empty" (equal (rm/format-repo-map nil 10) ""))
+      (chk "fmt-zero" (equal m-zero ""))
+      (chk "fmt-neg" (equal m-neg ""))
+      (chk "fmt-small-bound" (and (fx> (len m-small) 0) (fx<= (len m-small) 48)))
+      (chk "fmt-full-has-beta" (fx>= (string-find m-full "src/alpha.py:3 def beta\n" 0) 0))
+      (chk "fmt-full-has-aln" (fx>= (string-find m-full "src/aln_mod.aln:1 def core-fn\n" 0) 0))
+      (chk "fmt-deterministic" (equal m-full m-full2))
+      (chk "fmt-huge-ok" (equal m-full m-huge))
+      (chk "fz-empty-q" (fx= (rm/fuzzy-score-path "" "a.aln") 0))
+      (chk "fz-empty-c" (fx= (rm/fuzzy-score-path "a" "") 0))
+      (chk "fz-longer-q" (fx= (rm/fuzzy-score-path "abcdef" "abc") 0))
+      (chk "fz-exact" (fx= s-exact 1000))
+      (chk "fz-base" (fx= s-base 950))
+      (chk "fz-fpref" (and (fx>= s-fpref 800) (fx<= s-fpref 940)))
+      (chk "fz-bpref" (and (fx>= s-bpref 720) (fx<= s-bpref 900)))
+      (chk "fz-bsub" (and (fx>= s-bsub 600) (fx<= s-bsub 719)))
+      (chk "fz-fsub" (and (fx>= s-fsub 400) (fx<= s-fsub 599)))
+      (chk "fz-subseq" (and (fx>= s-subseq 1) (fx<= s-subseq 399)))
+      (chk "fz-order" (and (fx> s-exact s-base) (fx> s-base s-fpref)
+                           (fx> s-bpref s-bsub) (fx> s-bsub s-fsub)
+                           (fx> s-fsub s-subseq) (fx> s-subseq s-miss)))
+      (chk "fz-miss" (fx= s-miss 0)))))
+
+;; Test validate-patch-path boundaries and rejection rules.
+(def- test-patch-path () -> bool !io
+  (let ((long-path (repeat-n "a" 4097 (strbuf-new 4100))))
+    (and
+      (chk-ok-str "pp-ok-rel" (pe/validate-patch-path "src/alien_harness/a.aln") "src/alien_harness/a.aln")
+      (chk-ok-str "pp-ok-4096" (pe/validate-patch-path (repeat-n "a" 4096 (strbuf-new 4096))) (repeat-n "a" 4096 (strbuf-new 4096)))
+      (chk-ok-str "pp-ok-dotfile" (pe/validate-patch-path ".gitignore") ".gitignore")
+      (chk-ok-str "pp-ok-twodots-name" (pe/validate-patch-path "src/a..b.txt") "src/a..b.txt")
+      (chk-err-has "pp-empty" (pe/validate-patch-path "") "empty")
+      (chk-err-has "pp-too-long" (pe/validate-patch-path long-path) "4096")
+      (chk-err-has "pp-abs" (pe/validate-patch-path "/etc/passwd") "absolute")
+      (chk-err-has "pp-nul" (pe/validate-patch-path (make-nul-path)) "forbidden byte")
+      (chk-err-has "pp-bslash" (pe/validate-patch-path "src\\a.aln") "forbidden byte")
+      (chk-err-has "pp-cr" (pe/validate-patch-path "src/a\rb.aln") "forbidden byte")
+      (chk-err-has "pp-lf" (pe/validate-patch-path "src/a\nb.aln") "forbidden byte")
+      (chk-err-has "pp-dotdot" (pe/validate-patch-path "..") "invalid segment")
+      (chk-err-has "pp-dotdot-head" (pe/validate-patch-path "../secret") "invalid segment")
+      (chk-err-has "pp-dotdot-mid" (pe/validate-patch-path "a/../b") "invalid segment")
+      (chk-err-has "pp-dotdot-tail" (pe/validate-patch-path "a/..") "invalid segment")
+      (chk-err-has "pp-dot-seg" (pe/validate-patch-path "a/./b") "invalid segment")
+      (chk-err-has "pp-double-slash" (pe/validate-patch-path "a//b") "invalid segment")
+      (chk-err-has "pp-trailing-slash" (pe/validate-patch-path "src/") "trailing slash"))))
+
+;; Assert parse-patch-ops returns Err containing sub-s.
+(def- chk-parse-err ((name str) (patch str) (sub-s str)) -> bool !io
+  (match (pe/parse-patch-ops patch)
+    ((res/Ok _) (chk (cat name " expected Err") nil))
+    ((res/Err e) (chk-has name e sub-s))))
+
+;; Test parse-patch-ops, apply-update-hunks, and atomic dry-run-patch-batch.
+(def- test-patch-ops-and-apply () -> bool !io
+  (let* ((good-patch (cat "*** Begin Patch\r\n"
+                          "*** Add File: new.txt\r\n"
+                          "+hello\r\n"
+                          "+world\r\n"
+                          "*** Update File: main.py\n"
+                          "@@ fn main\n"
+                          " line1\n"
+                          "-line2\n"
+                          "+LINE2\n"
+                          " line3\n"
+                          "*** Delete File: old.txt\n"
+                          "*** End Patch\n"))
+         (empty-add "*** Begin Patch\n*** Add File: empty.txt\n*** End Patch")
+         (ops-r (pe/parse-patch-ops good-patch))
+         (vfiles (map-put (map-put (map) "main.py" "line1\nline2\nline3\n") "old.txt" "gone\n"))
+         (bad-patch (cat "*** Begin Patch\n"
+                         "*** Add File: staged.txt\n+ok\n"
+                         "*** Update File: main.py\n@@\n-MISSING\n+NOPE\n"
+                         "*** End Patch\n"))
+         (h-ok (list (pe/make-patchhunk (list "b") (list "B") "")
+                     (pe/make-patchhunk (list "d") (list "D") "")))
+         (h-miss (list (pe/make-patchhunk (list "zzz") (list "Z") "")))
+         (h-empty (list (pe/make-patchhunk nil (list "x") ""))))
+    (and
+      (chk-parse-err "po-empty" "" "empty patch")
+      (chk-parse-err "po-no-begin" "foo\n*** End Patch" "Begin Patch")
+      (chk-parse-err "po-no-end" "*** Begin Patch\n*** Delete File: a.txt" "End Patch")
+      (chk-parse-err "po-zero-ops" "*** Begin Patch\n*** End Patch" "zero operations")
+      (chk-parse-err "po-trailing" "*** Begin Patch\n*** Delete File: a\n*** End Patch\njunk" "trailing")
+      (chk-parse-err "po-bad-hdr" "*** Begin Patch\n*** Move File: a\n*** End Patch" "malformed")
+      (chk-parse-err "po-dup-path" "*** Begin Patch\n*** Delete File: a\n*** Delete File: a\n*** End Patch" "duplicate")
+      (chk-parse-err "po-dup-add-add" "*** Begin Patch\n*** Add File: a\n+1\n*** Add File: a\n+2\n*** End Patch" "duplicate")
+      (chk-parse-err "po-dup-add-upd" "*** Begin Patch\n*** Add File: a\n+1\n*** Update File: a\n@@\n-1\n+2\n*** End Patch" "duplicate")
+      (chk-parse-err "po-dup-upd-del" "*** Begin Patch\n*** Update File: a\n@@\n-1\n+2\n*** Delete File: a\n*** End Patch" "duplicate")
+      (chk-parse-err "po-dup-del-add" "*** Begin Patch\n*** Delete File: a\n*** Add File: a\n+1\n*** End Patch" "duplicate")
+      (chk-parse-err "po-bad-path" "*** Begin Patch\n*** Delete File: ../a\n*** End Patch" "invalid segment")
+      (chk-parse-err "po-add-bad-ln" "*** Begin Patch\n*** Add File: a\nno-plus\n*** End Patch" "must start with '+'")
+      (chk-parse-err "po-add-eof" "*** Begin Patch\n*** Add File: a\n+hi" "unexpected EOF")
+      (chk-parse-err "po-upd-zero-hunks" "*** Begin Patch\n*** Update File: a\n*** End Patch" "zero hunks")
+      (chk-parse-err "po-upd-bad-hdr" "*** Begin Patch\n*** Update File: a\nfoo\n*** End Patch" "expected '@@'")
+      (chk-parse-err "po-upd-empty-hunk" "*** Begin Patch\n*** Update File: a\n@@\n*** End Patch" "empty patch hunk")
+      (chk-parse-err "po-upd-bad-pfx" "*** Begin Patch\n*** Update File: a\n@@\n?x\n*** End Patch" "invalid hunk line")
+      (chk-parse-err "po-upd-empty-ln" "*** Begin Patch\n*** Update File: a\n@@\n\n*** End Patch" "empty line")
+      (chk "po-empty-add-ok"
+           (match (pe/parse-patch-ops empty-add)
+             ((res/Ok ops) (fx= (length ops) 1))
+             ((res/Err _) nil)))
+      (chk "po-hint-exact"
+           (match ops-r
+             ((res/Ok ops)
+              (match (car (cdr ops))
+                ((pe/PatchUpdate _ hks) (equal (pe/patchhunk-hint (car hks)) " fn main"))
+                (_ nil)))
+             ((res/Err _) nil)))
+      (chk "po-hint-empty"
+           (match (pe/parse-patch-ops "*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n*** End Patch")
+             ((res/Ok ops)
+              (match (car ops)
+                ((pe/PatchUpdate _ hks) (equal (pe/patchhunk-hint (car hks)) ""))
+                (_ nil)))
+             ((res/Err _) nil)))
+      (chk-ok-str "apply-leading-nl" (pe/apply-update-hunks "\na\n" (list (pe/make-patchhunk (list "a") (list "A") ""))) "\nA\n")
+      (chk-ok-str "apply-multi-nl" (pe/apply-update-hunks "a\nb\nc\nd\n" h-ok) "a\nB\nc\nD\n")
+      (chk-ok-str "apply-no-nl" (pe/apply-update-hunks "a\nb\nc\nd" h-ok) "a\nB\nc\nD")
+      (chk-err-has "apply-zero-hunks" (pe/apply-update-hunks "a" nil) "zero hunks")
+      (chk-err-has "apply-empty-ctx" (pe/apply-update-hunks "a" h-empty) "empty context")
+      (chk-err-has "apply-miss" (pe/apply-update-hunks "a\nb\n" h-miss) "hunk #0 context mismatch near line 3")
+      (chk-err-has "apply-hunk1-miss"
+                   (pe/apply-update-hunks "a\nb\nc\nd\n"
+                     (list (pe/make-patchhunk (list "a" "b") (list "A" "B") "")
+                           (pe/make-patchhunk (list "zzz") (list "Z") "")))
+                   "hunk #1 context mismatch near line 5")
+      (chk "batch-upd-then-fail"
+           (match (pe/dry-run-patch-batch vfiles
+                    (list (pe/PatchUpdate "main.py" (list (pe/make-patchhunk (list "line1") (list "L1") "")))
+                          (pe/PatchDelete "missing.txt")))
+             ((res/Ok _) nil)
+             ((res/Err e) (fx>= (string-find e "op #1" 0) 0))))
+      (chk "batch-del-then-fail"
+           (match (pe/dry-run-patch-batch vfiles
+                    (list (pe/PatchDelete "old.txt")
+                          (pe/PatchDelete "missing.txt")))
+             ((res/Ok _) nil)
+             ((res/Err e) (fx>= (string-find e "op #1" 0) 0))))
+      (chk "batch-empty-err"
+           (match (pe/dry-run-patch-batch vfiles nil)
+             ((res/Ok _) nil)
+             ((res/Err _) t)))
+      (chk "batch-ok"
+           (match ops-r
+             ((res/Err _) nil)
+             ((res/Ok ops)
+              (match (pe/dry-run-patch-batch vfiles ops)
+                ((res/Err _) nil)
+                ((res/Ok br)
+                 (let ((out (pe/patchbatchresult-files br)))
+                   (and (fx= (pe/patchbatchresult-applied br) 3)
+                        (fx= (pe/patchbatchresult-added br) 1)
+                        (fx= (pe/patchbatchresult-updated br) 1)
+                        (fx= (pe/patchbatchresult-deleted br) 1)
+                        (equal (map-get out "new.txt") "hello\nworld\n")
+                        (equal (map-get out "main.py") "line1\nLINE2\nline3\n")
+                        (not (map-has out "old.txt"))
+                        (map-has vfiles "old.txt"))))))))
+      (chk "batch-atomic-fail"
+           (match (pe/parse-patch-ops bad-patch)
+             ((res/Err _) nil)
+             ((res/Ok ops)
+              (match (pe/dry-run-patch-batch vfiles ops)
+                ((res/Ok _) nil)
+                ((res/Err e)
+                 (and (fx>= (string-find e "op #1" 0) 0)
+                      (not (map-has vfiles "staged.txt"))))))))
+      (chk "batch-add-exists-err"
+           (match (pe/dry-run-patch-batch vfiles (list (pe/PatchAdd "main.py" "x")))
+             ((res/Ok _) nil)
+             ((res/Err e) (fx>= (string-find e "already exists" 0) 0))))
+      (chk "batch-del-missing-err"
+           (match (pe/dry-run-patch-batch vfiles (list (pe/PatchDelete "nope.txt")))
+             ((res/Ok _) nil)
+             ((res/Err e) (fx>= (string-find e "missing" 0) 0)))))))
+
+;; Test FNV-1a 64-bit vectors, FreshnessMap, and format-edit-diagnostics across languages.
+(def- test-fnv-fresh-diag () -> bool !io
+  (let* ((fm0 (pe/freshness-empty))
+         (fm1 (pe/record-file-read fm0 "a.aln" "v1"))
+         (fm2 (pe/record-file-read fm1 "a.aln" "v2"))
+         (aln-ok "(def f () -> sym ;; (unclosed\n  (let ((s \"not ) closed \\\" }\")) 'ok))\n")
+         (aln-bad "(def f () -> i64\n  (let ((x [1 2 3)))\n")
+         (kt-ok "fun f() { /* outer /* inner { */ } */ val s = \"(\"; val t = \"\"\"[{\"\"\"; }\n")
+         (kt-bad "fun f() { /* unclosed\n")
+         (py-ok "def f():\n  s = \"\"\"unbalanced ([{\"\"\"\n  # comment )\n  return (1, 2)\n")
+         (py-bad "def f():\n  s = \"oops\n")
+         (js-ok "function f() { const s = `(${1})`; return [1]; } // {\n")
+         (go-ok "func f() { s := `unclosed (`; _ = s }\n")
+         (rs-ok "fn f<'a>(x: &'a str) -> char { let c = 'a'; let _ = c; ')' }\n")
+         (rs-bad "fn f() { let x = [1, 2; }\n"))
+    (and
+      (chk "fnv-empty" (equal (pe/fnv64-hex "") "cbf29ce484222325"))
+      (chk "fnv-a" (equal (pe/fnv64-hex "a") "af63dc4c8601ec8c"))
+      (chk "fnv-foobar" (equal (pe/fnv64-hex "foobar") "85944171f73967e8"))
+      (chk "fnv-hello-nl" (equal (pe/fnv64-hex "hello\n") "a9bc80cca21f28b3"))
+      (chk "fresh-unread" (eq (pe/check-file-freshness fm0 "a.aln" "v1") 'unread))
+      (chk "fresh-ok" (eq (pe/check-file-freshness fm1 "a.aln" "v1") 'ok))
+      (chk "fresh-stale" (eq (pe/check-file-freshness fm1 "a.aln" "v2") 'stale))
+      (chk "fresh-reread-ok" (eq (pe/check-file-freshness fm2 "a.aln" "v2") 'ok))
+      (chk "diag-aln-ok" (equal (pe/format-edit-diagnostics "a.aln" aln-ok) ""))
+      (chk-has "diag-aln-bad" (pe/format-edit-diagnostics "a.aln" aln-bad) "mismatch")
+      (chk-has "diag-aln-unclosed" (pe/format-edit-diagnostics "a.aln" "(a (b") "unclosed")
+      (chk-has "diag-aln-unmatched" (pe/format-edit-diagnostics "a.aln" ")") "unmatched")
+      (chk "diag-kt-ok" (equal (pe/format-edit-diagnostics "A.kt" kt-ok) ""))
+      (chk-has "diag-kt-bad" (pe/format-edit-diagnostics "A.kt" kt-bad) "unclosed-comment")
+      (chk "diag-py-ok" (equal (pe/format-edit-diagnostics "a.py" py-ok) ""))
+      (chk-has "diag-py-bad" (pe/format-edit-diagnostics "a.py" py-bad) "unclosed-quote")
+      (chk "diag-js-ok" (equal (pe/format-edit-diagnostics "a.ts" js-ok) ""))
+      (chk "diag-go-ok" (equal (pe/format-edit-diagnostics "a.go" go-ok) ""))
+      (chk "diag-rs-ok" (equal (pe/format-edit-diagnostics "a.rs" rs-ok) ""))
+      (chk-has "diag-rs-bad" (pe/format-edit-diagnostics "a.rs" rs-bad) "mismatch")
+      (chk "diag-unknown-skip" (equal (pe/format-edit-diagnostics "a.md" "(((") ""))
+      (chk "diag-no-ext-skip" (equal (pe/format-edit-diagnostics "Makefile" "(((") ""))
+      (chk "diag-no-ext-1char" (equal (pe/format-edit-diagnostics "a" "(") ""))
+      (chk-has "diag-dot-aln" (pe/format-edit-diagnostics ".aln" "(") "L1:1 unclosed")
+      (chk "diag-dir-dot-skip" (equal (pe/format-edit-diagnostics ".git/Makefile" "(((") ""))
+      (chk-has "diag-tsx-bad" (pe/format-edit-diagnostics "a.tsx" "(") "L1:1 unclosed")
+      (chk-has "diag-js-bad" (pe/format-edit-diagnostics "a.js" "(") "L1:1 unclosed")
+      (chk-has "diag-jsx-bad" (pe/format-edit-diagnostics "a.jsx" "(") "L1:1 unclosed")
+      (chk-has "diag-c-bad" (pe/format-edit-diagnostics "a.c" "(") "L1:1 unclosed")
+      (chk-has "diag-h-bad" (pe/format-edit-diagnostics "a.h" "(") "L1:1 unclosed")
+      (chk "diag-line-cmt-eof" (equal (pe/format-edit-diagnostics "a.kt" "fun f() {} // eof") ""))
+      (chk-has "diag-line-cmt-col" (pe/format-edit-diagnostics "a.kt" "// hi\n   )") "L2:4 unmatched")
+      (chk-has "diag-aln-cmt-col" (pe/format-edit-diagnostics "a.aln" "; hi\n  )") "L2:3 unmatched")
+      (chk-has "diag-js-lcmt-col" (pe/format-edit-diagnostics "a.js" "x // hi\n  )") "L2:3 unmatched")
+      (chk-has "diag-nl-col" (pe/format-edit-diagnostics "a.py" "\n)") "L2:1 unmatched")
+      (chk-has "diag-mismatch-then-close" (pe/format-edit-diagnostics "a.py" "(])") "L1:3 unmatched")
+      (chk-has "diag-blk-cmt-pos" (pe/format-edit-diagnostics "a.js" "/* a\nb */ )") "L2:6 unmatched")
+      (chk-has "diag-blk-nest-pos" (pe/format-edit-diagnostics "a.kt" "/* /* x */ y */ )") "L1:17 unmatched")
+      (chk-has "diag-blk-eof-star" (pe/format-edit-diagnostics "a.js" "/* *") "unclosed-comment")
+      (chk-has "diag-blk-eof-slash" (pe/format-edit-diagnostics "a.kt" "/* /") "unclosed-comment")
+      (chk-has "diag-triple-py-pos" (pe/format-edit-diagnostics "a.py" "\"\"\"a\"b\nc\"\"\" )") "L2:6 unmatched")
+      (chk-has "diag-triple-py-eof" (pe/format-edit-diagnostics "a.py" "\"\"\"abc") "unclosed-quote")
+      (chk-has "diag-triple-py-eof4" (pe/format-edit-diagnostics "a.py" "\"\"\"\"") "unclosed-quote")
+      (chk-has "diag-triple-kt-pos" (pe/format-edit-diagnostics "a.kt" "\"\"\"x\"y\"\"\" )") "L1:11 unmatched")
+      (chk-has "diag-quote-py-eof2" (pe/format-edit-diagnostics "a.py" "\"\"") "")
+      (chk-has "diag-quote-py-eof1" (pe/format-edit-diagnostics "a.py" "x = \"") "unclosed-quote")
+      (chk-has "diag-esc-nl-pos" (pe/format-edit-diagnostics "a.py" "\"a\\\nb\" )") "L2:4 unmatched")
+      (chk-has "diag-esc-q-pos" (pe/format-edit-diagnostics "a.py" "\"a\\\"b\" )") "L1:8 unmatched")
+      (chk-has "diag-str-nl-pos" (pe/format-edit-diagnostics "a.py" "\"a\nb\" )") "L2:4 unmatched")
+      (chk-has "diag-str-esc-eof" (pe/format-edit-diagnostics "a.py" "\"\\") "unclosed-quote")
+      (chk-has "diag-bt-pos" (pe/format-edit-diagnostics "a.go" "`a` )") "L1:5 unmatched")
+      (chk-has "diag-bt-eof" (pe/format-edit-diagnostics "a.go" "`abc") "unclosed-quote")
+      (chk-has "diag-sq-eof" (pe/format-edit-diagnostics "a.py" "'abc") "unclosed-quote")
+      (chk "diag-sq-esc" (equal (pe/format-edit-diagnostics "a.py" "'a\\'b'") ""))
+      (chk-has "diag-sq-pos" (pe/format-edit-diagnostics "a.py" "'a' )") "L1:5 unmatched")
+      (chk-has "diag-rs-bare-sq" (pe/format-edit-diagnostics "a.rs" "fn f() {} // '\n'") "unclosed-quote")
+      (chk "diag-rs-esc-char" (equal (pe/format-edit-diagnostics "a.rs" "let c = '\\'';") ""))
+      (chk-has "diag-rs-lifetime-eof" (pe/format-edit-diagnostics "a.rs" "'a") "L1:1")
+      (chk "diag-js-slash-eof" (equal (pe/format-edit-diagnostics "a.js" "a /") ""))
+      (chk-has "diag-open-col" (pe/format-edit-diagnostics "a.py" "ab(") "L1:3 unclosed")
+      (chk-has "diag-match-col" (pe/format-edit-diagnostics "a.py" "() )") "L1:4 unmatched")
+      (chk-has "diag-mismatch-col" (pe/format-edit-diagnostics "a.py" "( ] )") "L1:3 mismatch")
+      (chk "diag-cap-20"
+           (let ((d (pe/format-edit-diagnostics "a.py" (repeat-n ")" 25 (strbuf-new 25)))))
+             (and (fx>= (string-find d "25 issue(s)" 0) 0)
+                  (fx>= (string-find d "L1:20 " 0) 0)
+                  (fx< (string-find d "L1:21 " 0) 0))))
+      (chk "diag-empty-skip" (equal (pe/format-edit-diagnostics "a.aln" "") "")))))
+
+;; Repeat fuzzy-score-path n times to measure throughput.
+(def- bench-fuzzy-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bench-fuzzy-loop (fx+ i 1) n
+                      (fx+ acc (rm/fuzzy-score-path "rmap" "src/alien_harness/repo_map.aln")))))
+
+;; Run micro-benchmark including a 100KB single-line stress input.
+(def- run-bench () -> bool !io
+  (let* ((blob (cat "(def stress-root () -> str \"" (repeat-n "abcd " 20480 (strbuf-new 102500)) "\")"))
+         (t0 (sys-time-ns))
+         (syms (rm/extract-file-symbols "stress.aln" blob))
+         (ranked (rm/rank-repo-symbols (list (rm/make-repofile "stress.aln" blob)) 10))
+         (rmap (rm/format-repo-map ranked 64))
+         (h (pe/fnv64-hex blob))
+         (diag (pe/format-edit-diagnostics "stress.aln" blob))
+         (fsum (bench-fuzzy-loop 0 1000 0))
+         (t1 (sys-time-ns))
+         (ms (fx/ (fx- t1 t0) 1000000)))
+    (print (cat "[BENCH] pit-intel 100KB+1000x-fuzzy: " (number-to-string ms) " ms"
+                " syms=" (number-to-string (length syms))
+                " rmap_len=" (number-to-string (len rmap))
+                " fnv=" h
+                " diag_len=" (number-to-string (len diag))
+                " fsum=" (number-to-string fsum) "\n"))
+    (and (fx= (length syms) 1)
+         (fx= (len h) 16)
+         (fx= (len diag) 0)
+         (fx> fsum 0))))
+
+;; Run all pit_intel_test suites and exit 0 only if every assertion passes.
+(def main () -> i64 !io
+  (let ((ok (and (test-detect-lang)
+                 (test-extract-symbols)
+                 (test-extract-edge-cases)
+                 (test-rank-format-fuzzy)
+                 (test-rank-and-format-edges)
+                 (test-fuzzy-exact)
+                 (test-patch-path)
+                 (test-patch-ops-and-apply)
+                 (test-fnv-fresh-diag)
+                 (run-bench))))
+    (if ok
+      (progn (print "[PASS] pit-intel-test: ALL PASSED\n") 0)
+      (progn (print-err "[FAIL] pit-intel-test: FAILED\n") 1))))

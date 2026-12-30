@@ -43,6 +43,8 @@
     wait-ms)
 
   (import result :as res)
+  (import acr_ref :as aref)
+  (import acr_net :as net)
   (import alien_harness.os_fd :as osfd)
   (import json :as js)
   (import sh :as sh)
@@ -62,6 +64,11 @@
   ;; Yield briefly to let green actors process exits and restarts deterministically.
   (def wait-ms ((ms i64)) -> bool !actors
     (recv-match ((:after ms) t)))
+
+  ;; Allocate a process-wide unique monotonic correlation ref via acr_ref (fallback: monotonic ns).
+  (def- fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (net/acr-monotonic-ns) r)))
 
   ;; Parse positive integer argument from CLI slash command tokens.
   (def parse-i64-or-zero ((s str)) -> i64
@@ -124,6 +131,8 @@
          "- /spawn-branch <name> <task> -- run isolated CoW branch subagent with 3-way merge\n"
          "- /worktree create|diff|merge|remove|list [id] | /webfetch <url> -- isolated git worktrees & SSRF-guarded fetch\n"
          "- /hooks | /sandbox -- inspect active fail-closed hooks and OS kernel bash sandbox\n"
+         "- /principles [audit <text>] | /mode plan|act|architect|review | /budget [turns=n] [tokens=n] [usd=n]\n"
+         "- /map [max_tokens] | /graph [audit|explore|blast|context] | /tree | /recipe | /todo | /pair | /trajectory\n"
          "- /fleet | /spawn | /stop | /reset | /crash | /msg | /lock | /checkpoint | /mcp\n"
          "- /quit | /exit -- exit interactive TUI (use --ui web to abort a running turn)"))
 
@@ -248,7 +257,7 @@
   (def block-actor-loop ((em fl/EmitterPid) (next-idx i64) (cur-kind sym) (cur-idx i64)
                           (cur-buf str) (blks (list (tuple sym str str str)))
                           (staged (list (tuple sym str str str)))) -> bool (!io !actors)
-    (match (recv)
+    (recv-match
       ((BlkDelta ref kind tx r)
         (if (not (null staged))
           (progn
@@ -267,11 +276,15 @@
           (block-actor-loop em next-idx 'none 0 "" blks1
             (cons (vec 'toolcall cid nm ag) staged))))
       ((BlkCommitTools ref r)
-        (let* ((st (replay-staged-entries em (reverse staged) t next-idx cur-kind cur-idx cur-buf blks))
-               (blks2 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
-          (fl/emitter-flush em)
-          (send r (vec 'blk-ack ref t))
-          (block-actor-loop em (at st 0) 'none 0 "" blks2 nil)))
+        (if (null staged)
+          (progn
+            (send r (vec 'blk-ack ref t))
+            (block-actor-loop em next-idx cur-kind cur-idx cur-buf blks nil))
+          (let* ((st (replay-staged-entries em (reverse staged) t next-idx cur-kind cur-idx cur-buf blks))
+                 (blks2 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
+            (fl/emitter-flush em)
+            (send r (vec 'blk-ack ref t))
+            (block-actor-loop em (at st 0) 'none 0 "" blks2 nil))))
       ((BlkClearStaged ref r)
         (let ((st (replay-staged-entries em (reverse staged) nil next-idx cur-kind cur-idx cur-buf blks)))
           (fl/emitter-flush em)
@@ -291,31 +304,31 @@
 
   ;; Push a typed delta ('thinking or 'text) into StreamBlockActor (ref-correlated).
   (def blk-delta ((bp (pid BlockReq)) (kind sym) (tx str)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send bp (BlkDelta ref kind tx me))
       (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
 
   ;; Record a completed toolCall block in exact arrival order before tool execution.
   (def blk-tool-call ((bp (pid BlockReq)) (cid str) (nm str) (ag str)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send bp (BlkToolCall ref cid nm ag me))
       (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
 
   ;; Close any open contentIndex block, stop StreamBlockActor, and return exact arrival-ordered blocks.
   (def blk-stop ((bp (pid BlockReq))) -> (list (tuple sym str str str)) (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send bp (BlkStop ref me))
       (recv-match ((vec 'blk-done r bs) :when (fx= r ref) bs))))
 
   ;; Promote staged toolcall blocks to committed blocks inside StreamBlockActor.
   (def blk-commit-tools ((bp (pid BlockReq))) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send bp (BlkCommitTools ref me))
       (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
 
   ;; Discard staged uncommitted toolcalls (e.g. before retrying on provider failover).
   (def blk-clear-staged ((bp (pid BlockReq))) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send bp (BlkClearStaged ref me))
       (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
 
@@ -360,7 +373,7 @@
                        (fups (list str)) (pgid i64)
                        (waiters (list (pair i64 (pid (tuple sym i64 bool)))))
                        (granted-ref i64)) -> bool (!fs-ro !exec !actors !try)
-    (match (recv)
+    (recv-match
       ((CtlStartTurn ref r)
        (cond
          (rewinding
@@ -469,7 +482,7 @@
   ;; Mark live turn open inside TurnCtl before launching a turn worker, waiting atomically for any
   ;; in-flight serialized rewind/branch switch; on timeout cancels waiter with distinct sync ack!
   (def ctl-start-turn ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlStartTurn ref me))
       (recv-match
         ((vec 'ctl-bool r v) :when (fx= r ref) v)
@@ -480,73 +493,73 @@
 
   ;; Unconditionally reset TurnCtl after a turn-worker crash (reaping PGID and clearing busy/queues).
   (def ctl-crash-reset ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlCrashReset ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Atomically acquire the exclusive rewind gate on TurnCtl (returns nil if a turn is active).
   (def ctl-try-begin-rewind ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlTryBeginRewind ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Release the exclusive rewind gate on TurnCtl.
   (def ctl-end-rewind ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlEndRewind ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Atomically try to push one mid-turn steer (returns nil if the turn already settled).
   (def ctl-try-push-steer ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlTryPushSteer ref msg me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Atomically drain all queued steering messages from TurnCtl (ref-correlated).
   (def ctl-drain-steers ((ctl TurnCtlPid)) -> (list str) (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlDrainSteers ref me))
       (recv-match ((vec 'ctl-list r v) :when (fx= r ref) v))))
 
   ;; Atomically try to push one mid-turn follow_up (returns nil if the turn already settled).
   (def ctl-try-push-followup ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlTryPushFollowUp ref msg me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Atomically take the next follow-up (staying busy=t) or settle #(done aborted next-msg leftover-steers).
   (def ctl-take-next-or-finish ((ctl TurnCtlPid)) -> (tuple bool bool str (list str)) (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlTakeNextOrFinish ref me))
       (recv-match ((vec 'ctl-next r v) :when (fx= r ref) v))))
 
   ;; Record or clear the active bash process-group ID on TurnCtl (ref-correlated).
   (def ctl-set-pgid ((ctl TurnCtlPid) (pgid i64)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlSetPgid ref pgid me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Signal cooperative abort on TurnCtl and immediately kill any active bash PGID (ref-correlated).
   (def ctl-abort ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlAbort ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Query whether the current turn has been aborted (ref-correlated).
   (def ctl-is-aborted ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlIsAborted ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Query whether a turn is currently running inside TurnCtl (ref-correlated).
   (def- ctl-is-busy ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlIsBusy ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
   ;; Stop TurnCtl cleanly on shutdown (ref-correlated).
   (def ctl-stop ((ctl TurnCtlPid)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
+    (let ((me (self)) (ref (fresh-ref)))
       (send ctl (CtlStop ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 

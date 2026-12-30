@@ -7,9 +7,10 @@ ALIEN_LIB_DIR := $(ALIEN_DIR)/lib
 ALIEN := $(ALIEN_BIN_DIR)/alien
 ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
+ALIEN_PIT ?= $(shell command -v alien-pit 2>/dev/null || echo $(HOME)/.local/bin/alien-pit)
 CHECK_HEAD ?= HEAD
 
-.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test bench clean
+.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test bench bench-cache pit clean
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify
@@ -225,8 +226,26 @@ build-binaries:
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/principles.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/policy_engine.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/repo_map.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/patch_engine.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/loop_guard.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/workflow_ext.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/diag_engine.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/evidence_gate.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/codegraph.aln; \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/redteam_cache_test.aln $$OUT_FLAG build/redteam-cache-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_unit_test.aln $$OUT_FLAG build/pit-unit-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_gov_test.aln $$OUT_FLAG build/pit-gov-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_intel_test.aln $$OUT_FLAG build/pit-intel-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_flow_test.aln $$OUT_FLAG build/pit-flow-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_diag_test.aln $$OUT_FLAG build/pit-diag-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_evidence_test.aln $$OUT_FLAG build/pit-evidence-test; \
+	"$(ALIEN)" $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/pit_codegraph_test.aln $$OUT_FLAG build/pit-codegraph-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/redteam_intensive_test.aln $$OUT_FLAG build/redteam-intensive-test
 
 build: build-binaries build-sandbox
 
@@ -257,11 +276,71 @@ test: check build
 	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
 	printf '%s\n' "$$gc_out"; \
 	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 30/30 passed"; \
-	./build/rpc-e2e-test
+	./build/rpc-e2e-test; \
+	./build/redteam-cache-test; \
+	./build/pit-unit-test; \
+	./build/pit-gov-test; \
+	./build/pit-intel-test; \
+	./build/pit-flow-test; \
+	./build/pit-diag-test; \
+	./build/pit-evidence-test; \
+	./build/pit-codegraph-test; \
+	./build/pit-codegraph-test --gc-size 65536; \
+	./build/redteam-intensive-test; \
+	./build/redteam-intensive-test --gc-size 65536
 
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.
 bench: build
 	./build/alien-harness --bench
+
+# Run offline DeepSeek context-cache hit-rate and KV-simulator benchmarks (S1..S7).
+bench-cache: build
+	./build/alien-harness --bench-cache
+
+PIT_JOBS ?= 8
+PIT_MIN_SCORE ?= 9000
+PIT_TARGET ?=
+
+# Run alien-pit mutation testing across all 10 pure leaf libs (or single PIT_TARGET).
+pit:
+	@set -eu; \
+	if [ ! -x "$(ALIEN_PIT)" ]; then \
+	  echo "pit: missing alien-pit at $(ALIEN_PIT)" >&2; exit 1; \
+	fi; \
+	ALIEN_ABS="$$(cd "$(ALIEN_DIR)" && pwd -P)"; \
+	OUT_FLAG="--out-elf"; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then \
+	  OUT_FLAG="--link-exe"; \
+	fi; \
+	run_pit() { \
+	  t="$$1"; tf="$$2"; bin="$$3"; \
+	  "$(ALIEN_PIT)" run --target "$$t" --jobs "$(PIT_JOBS)" --stage-dir . \
+	    --min-score "$(PIT_MIN_SCORE)" \
+	    --build-cmd "mkdir -p build && $$ALIEN_ABS/build/alien --no-cache --strict-types --lib-dir src/platform/posix --lib-dir src --lib-dir $$ALIEN_ABS/lib --file $$tf $$OUT_FLAG $$bin" \
+	    --test-cmd "./$$bin"; \
+	}; \
+	if [ -n "$(PIT_TARGET)" ]; then \
+	  case "$(PIT_TARGET)" in \
+	    *principles*|*policy_engine*) run_pit "$(PIT_TARGET)" tests/pit_gov_test.aln build/pit-gov-test ;; \
+	    *repo_map*|*patch_engine*) run_pit "$(PIT_TARGET)" tests/pit_intel_test.aln build/pit-intel-test ;; \
+	    *loop_guard*|*workflow_ext*) run_pit "$(PIT_TARGET)" tests/pit_flow_test.aln build/pit-flow-test ;; \
+	    *diag_engine*) run_pit "$(PIT_TARGET)" tests/pit_diag_test.aln build/pit-diag-test ;; \
+	    *evidence_gate*) run_pit "$(PIT_TARGET)" tests/pit_evidence_test.aln build/pit-evidence-test ;; \
+	    *codegraph*) run_pit "$(PIT_TARGET)" tests/pit_codegraph_test.aln build/pit-codegraph-test ;; \
+	    *) run_pit "$(PIT_TARGET)" tests/pit_unit_test.aln build/pit-unit-test ;; \
+	  esac; \
+	else \
+	  run_pit src/alien_harness/llm_cost.aln tests/pit_unit_test.aln build/pit-unit-test; \
+	  run_pit src/alien_harness/principles.aln tests/pit_gov_test.aln build/pit-gov-test; \
+	  run_pit src/alien_harness/policy_engine.aln tests/pit_gov_test.aln build/pit-gov-test; \
+	  run_pit src/alien_harness/repo_map.aln tests/pit_intel_test.aln build/pit-intel-test; \
+	  run_pit src/alien_harness/patch_engine.aln tests/pit_intel_test.aln build/pit-intel-test; \
+	  run_pit src/alien_harness/loop_guard.aln tests/pit_flow_test.aln build/pit-flow-test; \
+	  run_pit src/alien_harness/workflow_ext.aln tests/pit_flow_test.aln build/pit-flow-test; \
+	  run_pit src/alien_harness/diag_engine.aln tests/pit_diag_test.aln build/pit-diag-test; \
+	  run_pit src/alien_harness/evidence_gate.aln tests/pit_evidence_test.aln build/pit-evidence-test; \
+	  run_pit src/alien_harness/codegraph.aln tests/pit_codegraph_test.aln build/pit-codegraph-test; \
+	fi
 
 # Remove compiled build artifacts.
 clean:

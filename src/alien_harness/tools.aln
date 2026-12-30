@@ -14,7 +14,7 @@
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
     build-clean-env-argv build-clean-env-argv-ex kill-pgrp-argv kill-pgrp! wrap-setsid-argv
     resolve-safe-path read-raw-file-bounded
-    tool-read tool-read-image tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
+    tool-read tool-read-image tool-write tool-edit tool-apply-patch tool-repo-map tool-codegraph tool-fuzzy-find tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
     execute-core-tool execute-core-tool-ex execute-core-tool-sandboxed
     tool-read-only-p
     ToolBatchCall make-toolbatchcall toolbatchcall-p
@@ -38,6 +38,10 @@
   (import acr_ref :as aref)
   (import alien_harness.sandbox :as sb)
   (import alien_harness.multimodal :as mm)
+  (import alien_harness.patch_engine :as pheng)
+  (import alien_harness.repo_map :as rmap)
+  (import alien_harness.codegraph :as cg)
+  (import alien_harness.diag_engine :as diag)
 
   ;; ================================================================
   ;; Data Types & Policy
@@ -142,7 +146,19 @@
         "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worker name to stop\"}},\"required\":[\"name\"]}")
       (make-toolspec "recall_memory"
         "Search embedded AlienDB memory using hybrid BM25 + SIMD vector RRF recall."
-        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max results (default 8)\"}},\"required\":[\"query\"]}")))
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max results (default 8)\"}},\"required\":[\"query\"]}")
+      (make-toolspec "apply_patch"
+        "Apply unified *** Begin Patch multi-file patch."
+        "{\"type\":\"object\",\"properties\":{\"patch\":{\"type\":\"string\"}},\"required\":[\"patch\"]}")
+      (make-toolspec "repo_map"
+        "Ranked workspace symbol map."
+        "{\"type\":\"object\",\"properties\":{\"max_tokens\":{\"type\":\"integer\"}}}")
+      (make-toolspec "fuzzy_find"
+        "Fuzzy-rank workspace file paths by query."
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}")
+      (make-toolspec "codegraph"
+        "Dependency graph explore, blast radius, task context, and arch audit."
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"explore\",\"blast\",\"context\",\"audit\"]},\"target\":{\"type\":\"string\"},\"hops\":{\"type\":\"integer\"},\"budget_bytes\":{\"type\":\"integer\"}}}")))
 
   ;; All built-in tool specifications exposed to LLM inference turns.
   (def all-builtin-tool-specs () -> (list ToolSpec)
@@ -901,8 +917,14 @@
                                  (hits (count-substr-loop raw old-text 0 0)))
                             (cond
                               ((fx= hits 0)
-                               (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
-                                 (make-toolresult "" nil "old_text not found in file" nil)))
+                               (let* ((_c2 (if close-d (close-fd-quiet dfd) t))
+                                      (sug (diag/suggest-closest-edit-match raw old-text))
+                                      (hint (if (null sug)
+                                              ""
+                                              (cat " (closest match at L" (str (diag/editmatch-line sug))
+                                                   " score=" (str (diag/editmatch-score-bps sug)) "bps: "
+                                                   (diag/editmatch-snippet sug) ")"))))
+                                 (make-toolresult "" nil (cat "old_text not found in file" hint) nil)))
                               ((fx> hits 1)
                                (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
                                  (make-toolresult "" nil (cat "old_text is not unique (" (str hits) " occurrences)") nil)))
@@ -915,6 +937,209 @@
                                    ((res/Err e) (make-toolresult "" nil e nil))
                                    ((res/Ok n)
                                     (make-toolresult "" t (cat "edited " raw-path " (" (str n) " bytes)") nil)))))))))))))))))))))
+
+  ;; Collect unique relative file paths referenced by PatchOps.
+  (def- patch-op-paths ((ops (list pheng/PatchOp)) (acc (list str))) -> (list str)
+    (if (null ops)
+      (reverse acc)
+      (let ((p (match (car ops)
+                 ((pheng/PatchAdd path _) path)
+                 ((pheng/PatchUpdate path _) path)
+                 ((pheng/PatchDelete path) path))))
+        (patch-op-paths (cdr ops) (cons p acc)))))
+
+  ;; Preload existing workspace files referenced by ops into a virtual map (fails on .git/oversize).
+  (def- preload-patch-files ((root-fd i64) (root str) (paths (list str)) (acc (map str str)))
+      -> (res/Result (map str str) str) (!fs !fs-ro !exec !try)
+    (if (null paths)
+      (res/Ok acc)
+      (let ((p (car paths)))
+        (if (path-targets-git-p root (fx>= root-fd 0) p)
+          (res/Err (cat "refusing patch inside .git metadata: " p))
+          (match (open-parent-dirfd-ex root-fd root p nil)
+            ((res/Err _) (preload-patch-files root-fd root (cdr paths) acc))
+            ((res/Ok tv)
+             (let* ((dfd (at tv 0))
+                    (close-d (at tv 1))
+                    (leaf (at tv 2))
+                    (fd (safe-openat dfd leaf 448 0)))
+               (if (fx< fd 0)
+                 (progn
+                   (if close-d (close-fd-quiet dfd) t)
+                   (preload-patch-files root-fd root (cdr paths) acc))
+                 (let* ((fst (safe-fstat fd))
+                        (fsize (if (vecp fst) (at fst 4) -1)))
+                   (if (or (fx< fsize 0) (fx> fsize 4194304))
+                     (progn
+                       (close-fd-quiet fd)
+                       (if close-d (close-fd-quiet dfd) t)
+                       (res/Err (cat "patch target exceeds 4 MiB limit: " p)))
+                     (let* ((pr (pread-bounded-loop fd 0 (fx+ fsize 1)
+                                  (strbuf-new (if (fx< fsize 65536) fsize 65536))))
+                            (_c1 (close-fd-quiet fd))
+                            (_c2 (if close-d (close-fd-quiet dfd) t)))
+                       (if (not (car pr))
+                         (res/Err (cat "failed to read patch target: " p))
+                         (preload-patch-files root-fd root (cdr paths) (put acc p (cdr pr)))))))))))))))
+
+  ;; Unlink a single regular file safely using pinned root-fd and .git check.
+  (def- delete-file-pinned ((root-fd i64) (root str) (raw-path str)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+    (if (path-targets-git-p root (fx>= root-fd 0) raw-path)
+      (res/Err (cat "refusing delete inside .git metadata: " raw-path))
+      (match (open-parent-dirfd-ex root-fd root raw-path nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tv)
+         (let* ((dfd (at tv 0))
+                (close-d (at tv 1))
+                (leaf (at tv 2))
+                (pdir (at tv 3))
+                (bad (or (path-str-touches-git-p pdir) (path-str-touches-git-p leaf)))
+                (ok-del (if bad
+                          nil
+                          (let ((rc (xa-try (lambda () -> i64 (osfd/os-unlinkat dfd leaf 0)))))
+                            (and (eq (at rc 0) 'ok) (fx= (at rc 1) 0)))))
+                (_cld (if close-d (close-fd-quiet dfd) t)))
+           (cond
+             (bad (res/Err (cat "refusing delete inside .git metadata: " raw-path)))
+             (ok-del (res/Ok t))
+             (t (res/Err (cat "failed to delete file: " raw-path)))))))))
+
+  ;; Safe string lookup with empty fallback for patch commit map.
+  (def- map-str-or ((m (map str str)) (k str)) -> str
+    (let ((v (get m k))) (if (null v) "" v)))
+
+  ;; Commit validated PatchOps after atomic dry-run succeeded, collecting syntax diagnostics.
+  (def- commit-patch-ops ((root-fd i64) (root str) (ops (list pheng/PatchOp))
+                          (files (map str str)) (diag-sb !strbuf)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (if (null ops)
+      (res/Ok (strbuf-to-str diag-sb))
+      (match (car ops)
+        ((pheng/PatchAdd p _)
+         (let* ((content (map-str-or files p))
+                (tr (tool-write-pinned root-fd root p content)))
+           (if (not (toolresult-ok tr))
+             (res/Err (toolresult-output tr))
+             (let ((d (pheng/format-edit-diagnostics p content)))
+               (commit-patch-ops root-fd root (cdr ops) files
+                 (if (fx> (len d) 0) (strbuf-push-str! diag-sb (cat "\n" d)) diag-sb))))))
+        ((pheng/PatchUpdate p _)
+         (let* ((content (map-str-or files p))
+                (tr (tool-write-pinned root-fd root p content)))
+           (if (not (toolresult-ok tr))
+             (res/Err (toolresult-output tr))
+             (let ((d (pheng/format-edit-diagnostics p content)))
+               (commit-patch-ops root-fd root (cdr ops) files
+                 (if (fx> (len d) 0) (strbuf-push-str! diag-sb (cat "\n" d)) diag-sb))))))
+        ((pheng/PatchDelete p)
+         (match (delete-file-pinned root-fd root p)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (commit-patch-ops root-fd root (cdr ops) files diag-sb)))))))
+
+  ;; Atomically validate (dry-run) and apply a unified multi-file patch using pinned root-fd.
+  (def- tool-apply-patch-pinned ((root-fd i64) (root str) (patch-text str))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (match (pheng/parse-patch-ops patch-text)
+      ((res/Err e) (make-toolresult "" nil (cat "patch parse error: " e) nil))
+      ((res/Ok ops)
+       (match (preload-patch-files root-fd root (patch-op-paths ops nil) (map))
+         ((res/Err e) (make-toolresult "" nil e nil))
+         ((res/Ok orig-map)
+          (match (pheng/dry-run-patch-batch orig-map ops)
+            ((res/Err e) (make-toolresult "" nil (cat "patch dry-run rejected: " e) nil))
+            ((res/Ok br)
+             (match (commit-patch-ops root-fd root ops (pheng/patchbatchresult-files br) (strbuf-new 64))
+               ((res/Err e) (make-toolresult "" nil (cat "patch commit error: " e) nil))
+               ((res/Ok diags)
+                (make-toolresult "" t
+                  (cat "applied patch: " (str (pheng/patchbatchresult-applied br))
+                       " op(s) (+" (str (pheng/patchbatchresult-added br))
+                       " ~" (str (pheng/patchbatchresult-updated br))
+                       " -" (str (pheng/patchbatchresult-deleted br)) ")" diags)
+                  nil))))))))))
+
+  ;; Atomically validate and apply a unified multi-file patch inside workspace root.
+  (def tool-apply-patch ((root str) (patch-text str)) -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-apply-patch-pinned -1 root patch-text))
+
+  ;; Convert scanned CodeFileEntry list into RepoFile records for repo_map ranking.
+  (def- code-entries->repofiles ((xs (list CodeFileEntry)) (acc (list rmap/RepoFile))) -> (list rmap/RepoFile)
+    (if (null xs)
+      (reverse acc)
+      (let ((e (car xs)))
+        (code-entries->repofiles (cdr xs)
+          (cons (rmap/make-repofile (codefileentry-rel-path e) (codefileentry-content e)) acc)))))
+
+  ;; Build a deterministic token-bounded ranked symbol map of pinned workspace code files.
+  (def tool-repo-map ((pol ToolPolicy) (max-tokens i64)) -> ToolResult (!fs !fs-ro !exec !try)
+    (let* ((lim (cond ((fx<= max-tokens 0) 2000) ((fx> max-tokens 16000) 16000) (t max-tokens)))
+           (scan-pr (scan-workspace-code-files-ex pol 200 65536))
+           (rfiles (code-entries->repofiles (car scan-pr) nil))
+           (ranked (rmap/rank-repo-symbols rfiles 256))
+           (txt (rmap/format-repo-map ranked lim)))
+      (make-toolresult "" t (if (fx= (len txt) 0) "(no symbols discovered)" txt) (cdr scan-pr))))
+
+  ;; Run pure-Alien codegraph analysis (explore|blast|context|audit) over workspace files.
+  (def tool-codegraph ((pol ToolPolicy) (action str) (target str) (hops i64) (budget-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (let* ((act (if (fx= (len action) 0) "audit" (string-downcase action)))
+           (bgt (cond ((fx<= budget-bytes 0) 4096) ((fx> budget-bytes 32768) 32768) (t budget-bytes)))
+           (h (cond ((fx<= hops 0) 2) ((fx> hops 6) 6) (t hops))))
+      (cond
+        ((not (or (equal act "audit") (equal act "explore") (equal act "blast") (equal act "context")))
+         (make-toolresult "" nil (cat "unknown codegraph action: " act " (use explore|blast|context|audit)") nil))
+        ((and (not (equal act "audit")) (fx= (len target) 0))
+         (make-toolresult "" nil (cat "codegraph " act " requires non-empty target") nil))
+        (t
+         (let* ((scan-pr (scan-workspace-code-files-ex pol 256 32768))
+                (rfiles (code-entries->repofiles (car scan-pr) nil))
+                (g (cg/build-codegraph rfiles))
+                (txt (cond
+                       ((equal act "explore") (cg/codegraph-explore g target h bgt))
+                       ((equal act "blast") (cg/format-blast-radius g target h bgt))
+                       ((equal act "context") (cg/codegraph-task-context g target 12 bgt))
+                       (t (cg/format-arch-audit (cg/codegraph-arch-audit g 10) bgt)))))
+           (make-toolresult "" t txt (cdr scan-pr)))))))
+
+  ;; Insert (score . path) descending (tie-break ascending path) retaining top k.
+  (def- insert-fuzzy-hit ((sc i64) (p str) (xs (list (pair i64 str))) (rem i64)) -> (list (pair i64 str))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list (cons sc p)))
+      ((or (fx> sc (car (car xs)))
+           (and (fx= sc (car (car xs))) (fx< (len p) (len (cdr (car xs))))))
+       (let ((tail (insert-fuzzy-hit (car (car xs)) (cdr (car xs)) (cdr xs) (fx- rem 1))))
+         (cons (cons sc p) tail)))
+      (t (cons (car xs) (insert-fuzzy-hit sc p (cdr xs) (fx- rem 1))))))
+
+  ;; Score workspace paths against query using repo_map/fuzzy-score-path.
+  (def- fuzzy-score-paths-loop ((paths (list str)) (q str) (lim i64) (acc (list (pair i64 str))))
+      -> (list (pair i64 str))
+    (if (null paths)
+      acc
+      (let* ((p (car paths))
+             (sc (rmap/fuzzy-score-path q p)))
+        (fuzzy-score-paths-loop (cdr paths) q lim
+          (if (fx> sc 0) (insert-fuzzy-hit sc p acc lim) acc)))))
+
+  ;; Format ranked fuzzy hits as newline-delimited "score\tpath" lines.
+  (def- fmt-fuzzy-hits ((xs (list (pair i64 str))) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (fmt-fuzzy-hits (cdr xs)
+        (strbuf-push-str! sb (cat (str (car (car xs))) "\t" (cdr (car xs)) "\n")))))
+
+  ;; Fuzzy-rank workspace file paths using repo_map/fuzzy-score-path (read-only, capped).
+  (def tool-fuzzy-find ((pol ToolPolicy) (query str) (lim i64)) -> ToolResult (!fs !fs-ro !exec !try)
+    (let ((q (if (fx> (len query) 256) (sub query 0 256) query))
+          (cap (cond ((fx<= lim 0) 20) ((fx> lim 100) 100) (t lim))))
+      (if (fx= (len q) 0)
+        (make-toolresult "" nil "fuzzy_find query must be non-empty" nil)
+        (match (walk-confined-files-ex (toolpolicy-root-fd pol) (toolpolicy-workspace pol) "")
+          ((res/Err e) (make-toolresult "" nil e nil))
+          ((res/Ok walked)
+           (let* ((hits (fuzzy-score-paths-loop (car walked) q cap nil))
+                  (txt (if (null hits) "(no fuzzy matches)" (fmt-fuzzy-hits hits (strbuf-new 256)))))
+             (make-toolresult "" t txt (cdr walked))))))))
 
   ;; Replace one exact unique occurrence of old-text with new-text atomically via pinned dirfd.
   (def tool-edit ((root str) (raw-path str) (old-text str) (new-text str))
@@ -1711,6 +1936,25 @@
                      (extract-json-int-arg args "limit" 400) max-b))))
                ((equal name "write") (dispatch-write pol cid args confirm-fn))
                ((equal name "edit") (dispatch-edit pol cid args confirm-fn))
+               ((equal name "apply_patch")
+                (match (require-json-str-arg args "patch")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok pt)
+                   (if (check-policy (toolpolicy-write-mode pol) "apply_patch" "apply_patch" confirm-fn)
+                     (tool-apply-patch-pinned rfd root pt)
+                     (make-toolresult cid nil "policy denied apply_patch" nil)))))
+               ((equal name "repo_map")
+                (tool-repo-map pol (extract-json-int-arg args "max_tokens" 2000)))
+               ((equal name "codegraph")
+                (tool-codegraph pol
+                  (extract-json-str-arg args "action" "audit")
+                  (extract-json-str-arg args "target" "")
+                  (extract-json-int-arg args "hops" 2)
+                  (extract-json-int-arg args "budget_bytes" 4096)))
+               ((equal name "fuzzy_find")
+                (match (require-json-str-arg args "query")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok q) (tool-fuzzy-find pol q (extract-json-int-arg args "limit" 20)))))
                ((equal name "bash")
                 (match (require-json-str-arg args "command")
                   ((res/Err e) (make-toolresult cid nil e nil))
@@ -1779,6 +2023,9 @@
         (equal name "web_fetch")
         (equal name "grep")
         (equal name "find")
+        (equal name "repo_map")
+        (equal name "codegraph")
+        (equal name "fuzzy_find")
         (equal name "recall_memory")
         (equal name "list_subagents")))
 

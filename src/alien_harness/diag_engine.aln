@@ -1,0 +1,538 @@
+;;; src/alien_harness/diag_engine.aln -- Pure multi-toolchain/LSP diagnostics & verify allowlist
+;;; Verifies cleanly with --strict-types --caps none. Zero regex backtracking, O(N) scanning.
+
+(module alien_harness.diag_engine
+  (export
+    DiagItem make-diagitem diagitem-tool diagitem-severity diagitem-code
+    diagitem-path diagitem-line diagitem-col diagitem-msg
+    EditMatch make-editmatch editmatch-line editmatch-end-line
+    editmatch-score-bps editmatch-snippet
+    parse-diagnostics parse-lsp-publish-diagnostics encode-lsp-diag-summary
+    dedup-and-rank-diagnostics filter-diagnostics-by-file format-repair-context
+    suggest-closest-edit-match validate-verify-cmd-p)
+
+  (struct DiagItem
+    (tool str)
+    (severity sym)
+    (code str)
+    (path str)
+    (line i64)
+    (col i64)
+    (msg str))
+
+  (struct EditMatch
+    (line i64)
+    (end-line i64)
+    (score-bps i64)
+    (snippet str))
+
+  ;; True when byte is ASCII space, tab, or CR.
+  (def- ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 13)))
+
+  ;; True when byte is ASCII digit 0-9.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Trim leading spaces/tabs/CR from s starting at i.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  ;; Trim trailing spaces/tabs/CR from s ending at hi.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII spaces, tabs, and CR.
+  (def- trim-s ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; True when s starts with prefix.
+  (def- starts-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (string-eq-at s 0 p)))
+
+  ;; Strip leading "file://" URI prefix when present.
+  (def- strip-file-uri ((p str)) -> str
+    (if (starts-p p "file://") (sub p 7 (len p)) p))
+
+  ;; Parse non-negative decimal integer starting at i, returning (val . next-i).
+  (def- parse-uint-at ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+    (if (and (fx< i n) (digit-p (byte s i)) (fx< acc 100000000))
+      (parse-uint-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+      (cons acc i)))
+
+  ;; Split string on LF into a list of trimmed-CR lines.
+  (def- split-lines ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((nl (string-find s "\n" i)))
+      (if (fx< nl 0)
+        (reverse (cons (trim-s (sub s i n)) acc))
+        (split-lines s (fx+ nl 1) n (cons (trim-s (sub s i nl)) acc)))))
+
+  ;; Classify message text into 'error, 'warning, or 'info.
+  (def- classify-msg ((msg str)) -> sym
+    (let ((m (string-downcase msg)))
+      (cond
+        ((or (fx>= (string-find m "error" 0) 0)
+             (fx>= (string-find m "undefined" 0) 0)
+             (fx>= (string-find m "failed" 0) 0)) 'error)
+        ((or (fx>= (string-find m "warn" 0) 0)
+             (fx>= (string-find m "unused" 0) 0)) 'warning)
+        (t 'info))))
+
+  ;; Parse "path:line:col" or "path:line:col: msg" returning DiagItem or nil.
+  (def- parse-plc ((s0 str) (tool str) (sev sym) (code str) (msg-ovr str)) -> (? DiagItem)
+    (let* ((s (strip-file-uri s0)) (n (len s)) (c1 (string-find s ":" 0)))
+      (if (fx< c1 0)
+        nil
+        (let* ((lpr (parse-uint-at s (fx+ c1 1) n 0))
+               (ln (car lpr))
+               (i2 (cdr lpr)))
+          (if (or (fx<= i2 (fx+ c1 1)) (fx<= ln 0))
+            nil
+            (let* ((has-col (and (fx< i2 n) (fx= (byte s i2) 58)))
+                   (cpr (if has-col (parse-uint-at s (fx+ i2 1) n 0) (cons 1 i2)))
+                   (col (car cpr))
+                   (i3 (cdr cpr))
+                   (tail0 (if (and (fx< i3 n) (fx= (byte s i3) 58)) (sub s (fx+ i3 1) n) (sub s i3 n)))
+                   (tail (trim-s tail0))
+                   (msg (if (fx> (len msg-ovr) 0) msg-ovr tail))
+                   (path (trim-s (sub s 0 c1))))
+              (if (or (fx= (len path) 0) (fx= (len msg) 0))
+                nil
+                (let* ((lmsg (string-downcase msg))
+                       (fsev (cond
+                               ((eq sev 'info)
+                                (cond
+                                  ((starts-p lmsg "error:") 'error)
+                                  ((starts-p lmsg "warning:") 'warning)
+                                  (t (classify-msg msg))))
+                               (t sev))))
+                  (make-diagitem tool fsev code path ln (if (fx> col 0) col 1) msg)))))))))
+
+  ;; Parse TypeScript "path(line,col): error TS1234: msg".
+  (def- parse-ts-line ((s str)) -> (? DiagItem)
+    (let ((lp (string-find s "(" 0)))
+      (if (fx<= lp 0)
+        nil
+        (let* ((n (len s))
+               (lpr (parse-uint-at s (fx+ lp 1) n 0))
+               (ln (car lpr)) (i1 (cdr lpr)))
+          (if (or (fx<= ln 0) (fx>= i1 n) (not (fx= (byte s i1) 44)))
+            nil
+            (let* ((cpr (parse-uint-at s (fx+ i1 1) n 0))
+                   (col (car cpr)) (i2 (cdr cpr)))
+              (if (or (fx<= col 0) (fx>= (fx+ i2 2) n)
+                      (not (fx= (byte s i2) 41)) (not (fx= (byte s (fx+ i2 1)) 58)))
+                nil
+                (let* ((rest (trim-s (sub s (fx+ i2 2) n)))
+                       (lr (string-downcase rest))
+                       (sev (cond ((starts-p lr "error") 'error)
+                                  ((starts-p lr "warning") 'warning)
+                                  (t 'info)))
+                       (cp (string-find rest ":" 0))
+                       (code (if (fx> cp 0) (trim-s (sub rest 0 cp)) ""))
+                       (msg (if (fx> cp 0) (trim-s (sub rest (fx+ cp 1) (len rest))) rest)))
+                  (make-diagitem "ts" sev code (trim-s (sub s 0 lp)) ln col msg)))))))))
+
+  ;; Parse a single header line (Alien/Rust) returning (tool sev code msg) or nil.
+  (def- parse-header-line ((ln str)) -> (? (tuple str sym str str))
+    (cond
+      ((or (starts-p ln "LispError:") (starts-p ln "TypeError:"))
+       (let ((c (string-find ln ":" 0)))
+         (vec "alien" 'error (sub ln 0 c) (trim-s (sub ln (fx+ c 1) (len ln))))))
+      ((starts-p ln "error[")
+       (let ((rb (string-find ln "]:" 6)))
+         (if (fx> rb 6)
+           (vec "rust" 'error (sub ln 6 rb) (trim-s (sub ln (fx+ rb 2) (len ln))))
+           nil)))
+      ((starts-p ln "warning[")
+       (let ((rb (string-find ln "]:" 8)))
+         (if (fx> rb 8)
+           (vec "rust" 'warning (sub ln 8 rb) (trim-s (sub ln (fx+ rb 2) (len ln))))
+           nil)))
+      ((starts-p ln "error: ")
+       (vec "rust" 'error "" (trim-s (sub ln 7 (len ln)))))
+      ((starts-p ln "warning: ")
+       (vec "rust" 'warning "" (trim-s (sub ln 9 (len ln)))))
+      (t nil)))
+
+  ;; Parse Kotlin/Gradle "e: file:///path:line:col msg" or "w: ...".
+  (def- parse-kt-line ((ln str)) -> (? DiagItem)
+    (cond
+      ((starts-p ln "e: ") (parse-plc (trim-s (sub ln 3 (len ln))) "kotlin" 'error "" ""))
+      ((starts-p ln "w: ") (parse-plc (trim-s (sub ln 3 (len ln))) "kotlin" 'warning "" ""))
+      (t nil)))
+
+  ;; Scan normalized lines into DiagItem list (max 200 items).
+  (def- scan-diag-lines ((lines (list str)) (hdr (? (tuple str sym str str)))
+                         (count i64) (acc (list DiagItem))) -> (list DiagItem)
+    (if (or (null lines) (fx>= count 200))
+      (reverse acc)
+      (let ((ln (car lines)))
+        (cond
+          ((fx= (len ln) 0) (scan-diag-lines (cdr lines) hdr count acc))
+          ((starts-p ln "--> ")
+           (let* ((loc (trim-s (sub ln 4 (len ln))))
+                  (d (if (null hdr)
+                       (parse-plc loc "generic" 'error "" "error")
+                       (parse-plc loc (at hdr 0) (at hdr 1) (at hdr 2) (at hdr 3)))))
+             (if (null d)
+               (scan-diag-lines (cdr lines) nil count acc)
+               (scan-diag-lines (cdr lines) nil (fx+ count 1) (cons d acc)))))
+          (t
+            (let ((nh (parse-header-line ln)))
+              (if (not (null nh))
+                (scan-diag-lines (cdr lines) nh count acc)
+                (let* ((kt (parse-kt-line ln))
+                       (ts (if (null kt) (parse-ts-line ln) kt))
+                       (gn (if (null ts) (parse-plc ln "generic" 'info "" "") ts)))
+                  (if (null gn)
+                    (scan-diag-lines (cdr lines) hdr count acc)
+                    (scan-diag-lines (cdr lines) nil (fx+ count 1) (cons gn acc)))))))))))
+
+  ;; Parse multi-toolchain compiler/linter output into structured DiagItem records.
+  (def parse-diagnostics ((output str)) -> (list DiagItem)
+    (scan-diag-lines (split-lines output 0 (len output) nil) nil 0 nil))
+
+  ;; Decode one JSON string literal starting after its opening quote into !strbuf.
+  (def- json-read-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (strbuf-to-str sb))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (let* ((e (byte s (fx+ i 1)))
+                  (ch (cond ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) (t e))))
+             (json-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb ch))))
+          (t (json-read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Find value start offset after "\"key\":" in JSON slice s, or -1 if absent.
+  (def- json-val-pos ((s str) (key str)) -> i64
+    (let* ((pat (cat "\"" key "\""))
+           (kpos (string-find s pat 0)))
+      (if (fx< kpos 0)
+        -1
+        (let ((col (string-find s ":" (fx+ kpos (len pat)))))
+          (if (fx< col 0) -1 (trim-lo s (fx+ col 1) (len s)))))))
+
+  ;; Extract string value for key inside JSON slice s ("" if absent).
+  (def- json-field-str ((s str) (key str)) -> str
+    (let ((v0 (json-val-pos s key)))
+      (if (and (fx>= v0 0) (fx< v0 (len s)) (fx= (byte s v0) 34))
+        (json-read-str-loop s (fx+ v0 1) (len s) (strbuf-new 32))
+        "")))
+
+  ;; Extract non-negative integer value for key inside JSON slice s (fallback if absent).
+  (def- json-field-int ((s str) (key str) (fallback i64)) -> i64
+    (let ((v0 (json-val-pos s key)))
+      (if (fx< v0 0)
+        fallback
+        (let ((pr (parse-uint-at s v0 (len s) 0)))
+          (if (fx> (cdr pr) v0) (car pr) fallback)))))
+
+  ;; Find matching closing brace '}' for '{' at pos respecting JSON strings.
+  (def- find-obj-end ((s str) (i i64) (n i64) (depth i64) (in-str bool)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          (in-str
+           (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-obj-end s (fx+ i 2) n depth t))
+             ((fx= b 34) (find-obj-end s (fx+ i 1) n depth nil))
+             (t (find-obj-end s (fx+ i 1) n depth t))))
+          ((fx= b 34) (find-obj-end s (fx+ i 1) n depth t))
+          ((fx= b 123) (find-obj-end s (fx+ i 1) n (fx+ depth 1) nil))
+          ((fx= b 125) (if (fx<= depth 1) i (find-obj-end s (fx+ i 1) n (fx- depth 1) nil)))
+          (t (find-obj-end s (fx+ i 1) n depth nil))))))
+
+  ;; Parse diagnostic objects inside an LSP diagnostics array slice.
+  (def- parse-lsp-array ((s str) (i i64) (n i64) (path str) (acc (list DiagItem))) -> (list DiagItem)
+    (let ((p (trim-lo s i n)))
+      (cond
+        ((or (fx>= p n) (fx= (byte s p) 93)) (reverse acc))
+        ((fx= (byte s p) 123)
+         (let ((end (find-obj-end s p n 0 nil)))
+           (if (fx< end 0)
+             (reverse acc)
+             (let* ((obj (sub s p (fx+ end 1)))
+                    (sp (string-find obj "\"start\"" 0))
+                    (start-obj (if (fx>= sp 0) (sub obj sp (len obj)) obj))
+                    (ln (fx+ (json-field-int start-obj "line" 0) 1))
+                    (col (fx+ (json-field-int start-obj "character" 0) 1))
+                    (sev-n (json-field-int obj "severity" 1))
+                    (sev (cond ((fx= sev-n 1) 'error) ((fx= sev-n 2) 'warning) (t 'info)))
+                    (code (json-field-str obj "code"))
+                    (src (json-field-str obj "source"))
+                    (msg (json-field-str obj "message"))
+                    (tool (if (fx> (len src) 0) src "lsp"))
+                    (acc2 (if (fx> (len msg) 0)
+                            (cons (make-diagitem tool sev code path ln col msg) acc)
+                            acc)))
+               (parse-lsp-array s (fx+ end 1) n path acc2)))))
+        (t (parse-lsp-array s (fx+ p 1) n path acc)))))
+
+  ;; Parse a JSON-RPC textDocument/publishDiagnostics payload into DiagItem records.
+  (def parse-lsp-publish-diagnostics ((json-str str)) -> (list DiagItem)
+    (let* ((uri (json-field-str json-str "uri"))
+           (dpos (string-find json-str "\"diagnostics\"" 0)))
+      (if (or (fx= (len uri) 0) (fx< dpos 0))
+        nil
+        (let ((lb (string-find json-str "[" dpos)))
+          (if (fx< lb 0)
+            nil
+            (parse-lsp-array json-str (fx+ lb 1) (len json-str) (strip-file-uri uri) nil))))))
+
+  ;; Push JSON-escaped string bytes into !strbuf.
+  (def- push-json-esc ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (push-json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (push-json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 10) (push-json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (push-json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (push-json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< b 32) (push-json-esc s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (push-json-esc s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Return lowercase string label for severity symbol.
+  (def- sev-label ((sev sym)) -> str
+    (cond ((eq sev 'error) "error") ((eq sev 'warning) "warning") (t "info")))
+
+  ;; Return numeric priority rank for severity (error=3 > warning=2 > info=1).
+  (def- sev-rank ((sev sym)) -> i64
+    (cond ((eq sev 'error) 3) ((eq sev 'warning) 2) (t 1)))
+
+  ;; Compare two strings strictly ascending by ASCII byte order.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when DiagItem a should sort before b (severity desc, path/line/col/msg asc).
+  (def- diag-before-p ((a DiagItem) (b DiagItem)) -> bool
+    (let ((ra (sev-rank (diagitem-severity a)))
+          (rb (sev-rank (diagitem-severity b))))
+      (cond
+        ((fx> ra rb) t)
+        ((fx< ra rb) nil)
+        ((str-lt-loop (diagitem-path a) (diagitem-path b) 0 (len (diagitem-path a)) (len (diagitem-path b))) t)
+        ((str-lt-loop (diagitem-path b) (diagitem-path a) 0 (len (diagitem-path b)) (len (diagitem-path a))) nil)
+        ((fx< (diagitem-line a) (diagitem-line b)) t)
+        ((fx> (diagitem-line a) (diagitem-line b)) nil)
+        ((fx< (diagitem-col a) (diagitem-col b)) t)
+        ((fx> (diagitem-col a) (diagitem-col b)) nil)
+        (t (str-lt-loop (diagitem-msg a) (diagitem-msg b) 0 (len (diagitem-msg a)) (len (diagitem-msg b)))))))
+
+  ;; Push all elements of xs onto acc in reverse order.
+  (def- rev-push ((xs (list DiagItem)) (acc (list DiagItem))) -> (list DiagItem)
+    (if (null xs) acc (rev-push (cdr xs) (cons (car xs) acc))))
+
+  ;; Merge two sorted DiagItem lists.
+  (def- merge-diags ((a (list DiagItem)) (b (list DiagItem)) (acc (list DiagItem))) -> (list DiagItem)
+    (cond
+      ((null a) (reverse (rev-push b acc)))
+      ((null b) (reverse (rev-push a acc)))
+      ((diag-before-p (car a) (car b)) (merge-diags (cdr a) b (cons (car a) acc)))
+      (t (merge-diags a (cdr b) (cons (car b) acc)))))
+
+  ;; Split DiagItem list into two halves for merge sort.
+  (def- split-diags ((xs (list DiagItem)) (a (list DiagItem)) (b (list DiagItem)))
+      -> (pair (list DiagItem) (list DiagItem))
+    (cond
+      ((null xs) (cons a b))
+      ((null (cdr xs)) (cons (cons (car xs) a) b))
+      (t (split-diags (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Merge-sort DiagItem list deterministically.
+  (def- sort-diags ((xs (list DiagItem))) -> (list DiagItem)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-diags xs nil nil)))
+        (merge-diags (sort-diags (car h)) (sort-diags (cdr h)) nil))))
+
+  ;; Deduplicate DiagItem entries by (path, line, col, severity, msg).
+  (def- dedup-loop ((xs (list DiagItem)) (seen (map str bool)) (acc (list DiagItem))) -> (list DiagItem)
+    (if (null xs)
+      (reverse acc)
+      (let* ((d (car xs))
+             (key (cat (diagitem-path d) ":" (number-to-string (diagitem-line d)) ":"
+                       (number-to-string (diagitem-col d)) ":" (sev-label (diagitem-severity d))
+                       ":" (diagitem-msg d))))
+        (if (map-get seen key)
+          (dedup-loop (cdr xs) seen acc)
+          (dedup-loop (cdr xs) (map-put seen key t) (cons d acc))))))
+
+  ;; Deduplicate and rank diagnostics (error > warning > info, then path/line/col/msg asc).
+  (def dedup-and-rank-diagnostics ((items (list DiagItem))) -> (list DiagItem)
+    (sort-diags (dedup-loop items (map) nil)))
+
+  ;; Keep only diagnostics matching path exactly.
+  (def filter-diagnostics-by-file ((items (list DiagItem)) (path str)) -> (list DiagItem)
+    (if (null items)
+      nil
+      (let ((d (car items)) (rest (filter-diagnostics-by-file (cdr items) path)))
+        (if (equal (diagitem-path d) path) (cons d rest) rest))))
+
+  ;; Count (errors . warnings) in a DiagItem list.
+  (def- count-sev ((xs (list DiagItem)) (ne i64) (nw i64)) -> (pair i64 i64)
+    (if (null xs)
+      (cons ne nw)
+      (let ((sv (diagitem-severity (car xs))))
+        (count-sev (cdr xs) (fx+ ne (if (eq sv 'error) 1 0)) (fx+ nw (if (eq sv 'warning) 1 0))))))
+
+  ;; Append JSON items array entries into !strbuf up to max-items.
+  (def- encode-items-loop ((xs (list DiagItem)) (left i64) (first bool) (sb !strbuf)) -> !strbuf
+    (if (or (null xs) (fx<= left 0))
+      sb
+      (let* ((d (car xs))
+             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"severity\":\"" (sev-label (diagitem-severity d)) "\",\"path\":\"")))
+             ((s3 !strbuf) (push-json-esc (diagitem-path d) 0 (len (diagitem-path d)) s2))
+             ((s4 !strbuf) (strbuf-push-str! s3 (cat "\",\"line\":" (number-to-string (diagitem-line d))
+                                                    ",\"col\":" (number-to-string (diagitem-col d)) ",\"code\":\"")))
+             ((s5 !strbuf) (push-json-esc (diagitem-code d) 0 (len (diagitem-code d)) s4))
+             ((s6 !strbuf) (strbuf-push-str! s5 "\",\"message\":\""))
+             ((s7 !strbuf) (push-json-esc (diagitem-msg d) 0 (len (diagitem-msg d)) s6))
+             ((s8 !strbuf) (strbuf-push-str! s7 "\"}")))
+        (encode-items-loop (cdr xs) (fx- left 1) nil s8))))
+
+  ;; Encode ranked diagnostics as a compact JSON summary capped at max-items.
+  (def encode-lsp-diag-summary ((items (list DiagItem)) (max-items i64)) -> str
+    (let* ((ranked (dedup-and-rank-diagnostics items))
+           (cnt (count-sev ranked 0 0))
+           (hdr (cat "{\"count\":" (number-to-string (length ranked))
+                     ",\"errors\":" (number-to-string (car cnt))
+                     ",\"warnings\":" (number-to-string (cdr cnt)) ",\"items\":["))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-new 256) hdr))
+           ((s2 !strbuf) (encode-items-loop ranked max-items t s1))
+           ((s3 !strbuf) (strbuf-push-str! s2 "]}")))
+      (strbuf-to-str s3)))
+
+  ;; Append repair-context diagnostic lines into !strbuf without exceeding max-bytes.
+  (def- repair-loop ((xs (list DiagItem)) (used i64) (max-bytes i64) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((d (car xs))
+             (cd (diagitem-code d))
+             (line (cat "[" (sev-label (diagitem-severity d)) "] " (diagitem-path d)
+                        ":" (number-to-string (diagitem-line d)) ":" (number-to-string (diagitem-col d))
+                        (if (fx> (len cd) 0) (cat " (" cd ")") "") ": " (diagitem-msg d) "\n"))
+             (llen (len line)))
+        (if (fx> (fx+ used llen) max-bytes)
+          (strbuf-to-str sb)
+          (repair-loop (cdr xs) (fx+ used llen) max-bytes (strbuf-push-str! sb line))))))
+
+  ;; Format a deterministic token-bounded (chars/4) diagnostic repair snippet.
+  (def format-repair-context ((items (list DiagItem)) (max-tokens i64)) -> str
+    (if (null items)
+      ""
+      (repair-loop (dedup-and-rank-diagnostics items) 0 (fx* max-tokens 4) (strbuf-new 256))))
+
+  ;; Compute byte-position match similarity bps (0..10000) between trimmed lines a and b.
+  (def- line-sim-bps ((a str) (b str) (i i64) (lim i64) (hits i64)) -> i64
+    (if (fx>= i lim)
+      (fx/ (fx* hits 10000) (if (fx> (len a) (len b)) (len a) (len b)))
+      (line-sim-bps a b (fx+ i 1) lim (fx+ hits (if (fx= (byte a i) (byte b i)) 1 0)))))
+
+  ;; Score one line pair a vs b in bps (exact=10000, substring>=7000, prefix/byte overlap).
+  (def- pair-sim-bps ((a str) (b str)) -> i64
+    (cond
+      ((equal a b) 10000)
+      ((or (fx= (len a) 0) (fx= (len b) 0)) 0)
+      ((fx>= (string-find b a 0) 0) 7500)
+      ((fx>= (string-find a b 0) 0) 7000)
+      (t (line-sim-bps a b 0 (if (fx< (len a) (len b)) (len a) (len b)) 0))))
+
+  ;; Score window of target lines against needle lines, returning average bps.
+  (def- score-window ((c-lines (list str)) (o-lines (list str)) (sum i64) (n i64)) -> i64
+    (if (or (null c-lines) (null o-lines))
+      (fx/ sum n)
+      (score-window (cdr c-lines) (cdr o-lines) (fx+ sum (pair-sim-bps (car c-lines) (car o-lines))) (fx+ n 1))))
+
+  ;; Return compact snippet of first k lines (capped at 200 bytes).
+  (def- take-snippet ((xs (list str)) (k i64) (sb !strbuf)) -> str
+    (if (or (null xs) (fx<= k 0))
+      (sub (strbuf-to-str sb) 0 200)
+      (let* (((s1 !strbuf) (strbuf-push-str! sb (car xs)))
+             ((s2 !strbuf) (if (fx> k 1) (strbuf-push-byte! s1 10) s1)))
+        (take-snippet (cdr xs) (fx- k 1) s2))))
+
+  ;; Scan file lines for best matching window against o-lines.
+  (def- find-best-window ((c-lines (list str)) (o-lines (list str)) (o-len i64)
+                          (ln i64) (best (? EditMatch))) -> (? EditMatch)
+    (if (null c-lines)
+      best
+      (let* ((sc (score-window c-lines o-lines 0 0))
+             (nb (if (and (fx>= sc 3000) (or (null best) (fx> sc (editmatch-score-bps best))))
+                   (make-editmatch ln (fx+ ln (fx- o-len 1)) sc (take-snippet c-lines o-len (strbuf-new 64)))
+                   best)))
+        (find-best-window (cdr c-lines) o-lines o-len (fx+ ln 1) nb))))
+
+  ;; Suggest closest matching line range and snippet for a missing edit target, or nil.
+  (def suggest-closest-edit-match ((content str) (old-text str)) -> (? EditMatch)
+    (let* ((c-lines (split-lines content 0 (len content) nil))
+           (o-lines (split-lines old-text 0 (len old-text) nil)))
+      (find-best-window c-lines o-lines (length o-lines) 1 nil)))
+
+  ;; Reject forbidden shell metacharacters and control bytes in verify commands.
+  (def- bad-cmd-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 0) (fx= b 10) (fx= b 13) (fx= b 59) (fx= b 38)
+                (fx= b 124) (fx= b 96) (fx= b 60) (fx= b 62)
+                (and (fx= b 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 40)))
+          t
+          (bad-cmd-byte-p s (fx+ i 1) n)))))
+
+  ;; Split command string on ASCII spaces into non-empty tokens.
+  (def- split-cmd-tokens ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((p (trim-lo s i n)))
+      (if (fx>= p n)
+        (reverse acc)
+        (let* ((sp (string-find s " " p))
+               (e (if (fx< sp 0) n sp)))
+          (split-cmd-tokens s e n (cons (sub s p e) acc))))))
+
+  ;; True when any token matches dangerous traversal or exec flags (allows Go "./...").
+  (def- bad-cmd-arg-p ((toks (list str))) -> bool
+    (if (null toks)
+      nil
+      (let ((t0 (car toks)))
+        (if (or (and (not (equal t0 "./...")) (fx>= (string-find t0 ".." 0) 0))
+                (equal t0 "-c") (equal t0 "--exec"))
+          t
+          (bad-cmd-arg-p (cdr toks))))))
+
+  ;; True when str matches one of the allowed strings in xs.
+  (def- in-list-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list-p x (cdr xs)))))
+
+  ;; Strict allowlist validator for safe read-only check, lint, and test commands.
+  (def validate-verify-cmd-p ((cmd str)) -> bool
+    (let* ((c (trim-s cmd)) (n (len c)))
+      (if (or (fx= n 0) (fx> n 512) (bad-cmd-byte-p c 0 n))
+        nil
+        (let ((toks (split-cmd-tokens c 0 n nil)))
+          (if (or (null toks) (bad-cmd-arg-p (cdr toks)))
+            nil
+            (let* ((bin (car toks)) (arg1 (if (null (cdr toks)) "" (car (cdr toks)))))
+              (cond
+                ((equal bin "make") (in-list-p arg1 (list "check" "test" "build" "bench" "bench-cache" "pit" "lint")))
+                ((equal bin "cargo") (in-list-p arg1 (list "check" "test" "clippy")))
+                ((equal bin "go") (in-list-p arg1 (list "test" "vet")))
+                ((equal bin "python3")
+                 (and (equal arg1 "-m") (not (null (cdr (cdr toks)))) (equal (car (cdr (cdr toks))) "pytest")))
+                ((equal bin "npm")
+                 (or (equal arg1 "test")
+                     (and (equal arg1 "run") (not (null (cdr (cdr toks))))
+                          (in-list-p (car (cdr (cdr toks))) (list "test" "lint" "check" "build")))))
+                ((in-list-p bin (list "pytest" "ruff" "flake8" "mypy" "eslint" "tsc" "alien-test" "alien-pit")) t)
+                ((equal bin "alien-fmt") (equal arg1 "--check"))
+                ((equal bin "alien") (in-list-p "--check-only" (cdr toks)))
+                (t nil)))))))))

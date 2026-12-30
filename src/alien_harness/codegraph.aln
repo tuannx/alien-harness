@@ -1,0 +1,774 @@
+;;; src/alien_harness/codegraph.aln -- Pure-Alien codegraph analysis leaf library on db.graph
+;;; Verifies cleanly with --strict-types --caps none. Zero external deps, O(V+E) bounded traversal.
+
+(module alien_harness.codegraph
+  (export
+    CodeGraph make-codegraph codegraph-store codegraph-path-to-id codegraph-id-to-path
+    codegraph-id-to-layer codegraph-sym-to-ids codegraph-file-count codegraph-edge-count
+    BlastHit make-blasthit blasthit-path blasthit-hop blasthit-fan-in blasthit-fan-out
+    ArchAudit make-archaudit archaudit-files archaudit-edges archaudit-cycles
+    archaudit-hubs archaudit-layer-edges archaudit-smells
+    GraphDelta make-graphdelta graphdelta-added-files graphdelta-removed-files
+    graphdelta-added-edges graphdelta-removed-edges graphdelta-new-cycles graphdelta-summary
+    path-layer extract-import-tokens build-codegraph
+    codegraph-explore codegraph-blast-radius format-blast-radius
+    codegraph-task-context codegraph-arch-audit format-arch-audit codegraph-diff)
+
+  (import result :as res)
+  (import db.graph :as g)
+  (import alien_harness.repo_map :as rmap)
+
+  ;; Immutable code dependency graph backed by AlienDB's pure GraphStore.
+  (struct CodeGraph
+    (store g/GraphStore)
+    (path-to-id (map str i64))
+    (id-to-path (map i64 str))
+    (id-to-layer (map i64 str))
+    (sym-to-ids (map str (list i64)))
+    (file-count i64)
+    (edge-count i64))
+
+  ;; One upstream file hit returned by BFS blast-radius traversal.
+  (struct BlastHit
+    (path str)
+    (hop i64)
+    (fan-in i64)
+    (fan-out i64))
+
+  ;; Architectural health snapshot with cycles, fan-in hubs, layer coupling, and smells.
+  (struct ArchAudit
+    (files i64)
+    (edges i64)
+    (cycles (list (list str)))
+    (hubs (list (tuple str i64 i64)))
+    (layer-edges (list (tuple str str i64)))
+    (smells (list str)))
+
+  ;; Structural delta between two CodeGraph snapshots (e.g. across CoW branches).
+  (struct GraphDelta
+    (added-files i64)
+    (removed-files i64)
+    (added-edges i64)
+    (removed-edges i64)
+    (new-cycles i64)
+    (summary str))
+
+  ;; Clamp integer v into inclusive range [lo, hi].
+  (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Lexicographic byte comparison a < b.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Return t when string a sorts strictly before string b.
+  (def- str-lt-p ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Find last index of byte needle in s[0..i), or -1 if absent.
+  (def- last-byte ((s str) (needle i64) (i i64)) -> i64
+    (cond
+      ((fx<= i 0) -1)
+      ((fx= (byte s (fx- i 1)) needle) (fx- i 1))
+      (t (last-byte s needle (fx- i 1)))))
+
+  ;; True when byte is ASCII whitespace.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13)))
+
+  ;; Advance index past ASCII whitespace.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+  ;; True when byte belongs to a bare import/identifier token.
+  (def- tok-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 58)))
+
+  ;; Advance index while bytes satisfy tok-byte-p.
+  (def- scan-tok ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (tok-byte-p (byte s i))) (scan-tok s (fx+ i 1) n) i))
+
+  ;; Return basename without extension for a relative path or import path.
+  (def- path-stem ((p str)) -> str
+    (let* ((n (len p))
+           (sl (last-byte p 47 n))
+           (base (sub p (fx+ sl 1) n))
+           (dot (last-byte base 46 (len base))))
+      (if (fx> dot 0) (sub base 0 dot) base)))
+
+  ;; Extract final segment after '.', '/', or '::' from a module/import token.
+  (def- import-tail ((tok str)) -> str
+    (let* ((n (len tok))
+           (d (last-byte tok 46 n))
+           (s (last-byte tok 47 n))
+           (c (last-byte tok 58 n))
+           (m1 (if (fx> d s) d s))
+           (m2 (if (fx> c m1) c m1)))
+      (sub tok (fx+ m2 1) n)))
+
+  ;; Extract architectural layer (directory prefix) from a relative path.
+  (def path-layer ((path str)) -> str
+    (let ((sl (last-byte path 47 (len path))))
+      (if (fx<= sl 0) "root" (sub path 0 sl))))
+
+  ;; Extract first quoted substring inside s[from..n), or "" if absent.
+  (def- first-quoted ((s str) (from i64) (n i64)) -> str
+    (let ((q1 (string-find s "\"" from)))
+      (if (fx< q1 0)
+        ""
+        (let ((q2 (string-find s "\"" (fx+ q1 1))))
+          (if (fx< q2 0) "" (sub s (fx+ q1 1) q2))))))
+
+  ;; Extract import token from a single Alien line `(import a.b.c ...)`.
+  (def- parse-imp-aln ((ln str) (n i64)) -> (list str)
+    (if (not (string-eq-at ln 0 "(import "))
+      nil
+      (let* ((i0 (skip-ws ln 8 n))
+             (i1 (scan-tok ln i0 n))
+             (tok (sub ln i0 i1)))
+        (if (fx= (len tok) 0) nil (list (import-tail tok))))))
+
+  ;; Extract import token from a Kotlin or Java line `import a.b.Name`.
+  (def- parse-imp-jvm ((ln str) (n i64)) -> (list str)
+    (if (not (string-eq-at ln 0 "import "))
+      nil
+      (let* ((i0 (skip-ws ln 7 n))
+             (i1 (scan-tok ln i0 n))
+             (tok (sub ln i0 i1))
+             (tl (import-tail tok)))
+        (if (or (fx= (len tl) 0) (equal tl "*")) nil (list tl)))))
+
+  ;; Extract import token from a JS/TS line containing `from "..."` or `require("...")`.
+  (def- parse-imp-js ((ln str) (n i64)) -> (list str)
+    (let* ((fp (string-find ln "from \"" 0))
+           (rp (if (fx>= fp 0) fp (string-find ln "require(\"" 0))))
+      (if (fx< rp 0)
+        nil
+        (let ((q (first-quoted ln rp n)))
+          (if (fx= (len q) 0) nil (list (path-stem q)))))))
+
+  ;; Extract import tokens from a Python line `from a.b import c` or `import a.b`.
+  (def- parse-imp-py ((ln str) (n i64)) -> (list str)
+    (cond
+      ((string-eq-at ln 0 "from ")
+       (let* ((i0 (skip-ws ln 5 n))
+              (i1 (scan-tok ln i0 n))
+              (mod-t (import-tail (sub ln i0 i1)))
+              (ip (string-find ln " import " i1)))
+         (if (fx< ip 0)
+           (if (fx> (len mod-t) 0) (list mod-t) nil)
+           (let* ((j0 (skip-ws ln (fx+ ip 8) n))
+                  (j1 (scan-tok ln j0 n))
+                  (sym-t (sub ln j0 j1)))
+             (cond
+               ((and (fx> (len sym-t) 0) (not (equal sym-t "*")))
+                (list mod-t sym-t))
+               ((fx> (len mod-t) 0) (list mod-t))
+               (t nil))))))
+      ((string-eq-at ln 0 "import ")
+       (let* ((i0 (skip-ws ln 7 n))
+              (i1 (scan-tok ln i0 n))
+              (tl (import-tail (sub ln i0 i1))))
+         (if (fx> (len tl) 0) (list tl) nil)))
+      (t nil)))
+
+  ;; Extract import token from a Rust line `use a::b::c` or `mod foo`.
+  (def- parse-imp-rs ((ln str) (n i64)) -> (list str)
+    (cond
+      ((string-eq-at ln 0 "use ")
+       (let* ((i0 (skip-ws ln 4 n))
+              (i1 (scan-tok ln i0 n))
+              (tl (import-tail (sub ln i0 i1))))
+         (if (fx> (len tl) 0) (list tl) nil)))
+      ((string-eq-at ln 0 "mod ")
+       (let* ((i0 (skip-ws ln 4 n))
+              (i1 (scan-tok ln i0 n))
+              (tl (sub ln i0 i1)))
+         (if (fx> (len tl) 0) (list tl) nil)))
+      (t nil)))
+
+  ;; Extract import token from a Go import line containing a quoted package path.
+  (def- parse-imp-go ((ln str) (n i64)) -> (list str)
+    (let ((q (first-quoted ln 0 n)))
+      (if (fx= (len q) 0) nil (list (import-tail q)))))
+
+  ;; Parse one trimmed line according to language into import target tokens.
+  (def- parse-imp-line ((lang sym) (ln str)) -> (list str)
+    (let ((n (len ln)))
+      (cond
+        ((eq lang 'aln) (parse-imp-aln ln n))
+        ((or (eq lang 'kt) (eq lang 'java)) (parse-imp-jvm ln n))
+        ((or (eq lang 'ts) (eq lang 'js)) (parse-imp-js ln n))
+        ((eq lang 'py) (parse-imp-py ln n))
+        ((eq lang 'rs) (parse-imp-rs ln n))
+        ((eq lang 'go) (parse-imp-go ln n))
+        (t nil))))
+
+  ;; Prepend new tokens uniquely onto acc up to remaining cap.
+  (def- add-uniq-toks ((toks (list str)) (seen (map str bool)) (acc (list str)) (rem i64))
+      -> (tuple (map str bool) (list str) i64)
+    (if (or (null toks) (fx<= rem 0))
+      (vec seen acc rem)
+      (let ((tk (car toks)))
+        (if (get seen tk)
+          (add-uniq-toks (cdr toks) seen acc rem)
+          (add-uniq-toks (cdr toks) (put seen tk t) (cons tk acc) (fx- rem 1))))))
+
+  ;; Single-pass bounded line scanner extracting import tokens (max 512B/line, max 128 tokens).
+  (def- extract-imp-loop ((lang sym) (s str) (pos i64) (n i64) (seen (map str bool))
+                          (acc (list str)) (rem i64)) -> (list str)
+    (if (or (fx>= pos n) (fx<= rem 0))
+      (reverse acc)
+      (let* ((nl (string-find s "\n" pos))
+             (eol (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (p0 (skip-ws s pos eol))
+             (cap (let ((e (fx+ p0 512))) (if (fx< e eol) e eol)))
+             (ln (sub s p0 cap))
+             (res (add-uniq-toks (parse-imp-line lang ln) seen acc rem)))
+        (extract-imp-loop lang s nxt n (at res 0) (at res 1) (at res 2)))))
+
+  ;; Extract unique bounded import tokens from file content for a detected language.
+  (def extract-import-tokens ((lang sym) (content str)) -> (list str)
+    (extract-imp-loop lang content 0 (len content) (map) nil 128))
+
+  ;; Insert RepoFile ascending by path for deterministic ID assignment.
+  (def- insert-rf-asc ((rf rmap/RepoFile) (xs (list rmap/RepoFile)) (rev (list rmap/RepoFile)))
+      -> (list rmap/RepoFile)
+    (cond
+      ((null xs) (append (reverse rev) (list rf)))
+      ((str-lt-p (rmap/repofile-path rf) (rmap/repofile-path (car xs)))
+       (append (reverse rev) (cons rf xs)))
+      (t (insert-rf-asc rf (cdr xs) (cons (car xs) rev)))))
+
+  ;; Sort RepoFiles ascending by path.
+  (def- sort-rf-asc ((xs (list rmap/RepoFile)) (acc (list rmap/RepoFile))) -> (list rmap/RepoFile)
+    (if (null xs) acc (sort-rf-asc (cdr xs) (insert-rf-asc (car xs) acc nil))))
+
+  ;; Append file id to a list-valued map entry.
+  (def- map-push-id ((m (map str (list i64))) (k str) (id i64)) -> (map str (list i64))
+    (let ((prev (get m k)))
+      (put m k (if (null prev) (list id) (cons id prev)))))
+
+  ;; Register extracted symbol names for file id inside sym-to-ids.
+  (def- index-syms-loop ((syms (list rmap/RepoSymbol)) (id i64) (m (map str (list i64))))
+      -> (map str (list i64))
+    (if (null syms)
+      m
+      (index-syms-loop (cdr syms) id (map-push-id m (rmap/reposymbol-name (car syms)) id))))
+
+  ;; Insert all sorted files as GraphObj nodes and build lookup indexes.
+  (def- add-nodes-loop ((files (list rmap/RepoFile)) (id i64) (st g/GraphStore)
+                        (p2i (map str i64)) (i2p (map i64 str)) (i2l (map i64 str))
+                        (stem2i (map str (list i64))) (sym2i (map str (list i64))))
+      -> (tuple g/GraphStore (map str i64) (map i64 str) (map i64 str)
+                (map str (list i64)) (map str (list i64)) i64)
+    (if (null files)
+      (vec st p2i i2p i2l stem2i sym2i (fx- id 1))
+      (let* ((f (car files))
+             (p (rmap/repofile-path f))
+             (c (rmap/repofile-content f))
+             (st1 (match (g/graph-obj-add st id 'file p) ((res/Ok s) s) ((res/Err _) st)))
+             (stem (path-stem p))
+             (syms (rmap/extract-file-symbols p c)))
+        (add-nodes-loop (cdr files) (fx+ id 1) st1
+          (put p2i p id) (put i2p id p) (put i2l id (path-layer p))
+          (map-push-id stem2i stem id) (index-syms-loop syms id sym2i)))))
+
+  ;; Add unique non-self directed 'dep edges (plus automatic 'rev-dep inverse) from src-id to dst-ids.
+  (def- add-edges-for-ids ((src-id i64) (dsts (list i64)) (st g/GraphStore)
+                           (seen (map i64 bool)) (ec i64)) -> (tuple g/GraphStore (map i64 bool) i64)
+    (if (null dsts)
+      (vec st seen ec)
+      (let ((d (car dsts)))
+        (if (or (fx= d src-id) (get seen d))
+          (add-edges-for-ids src-id (cdr dsts) st seen ec)
+          (add-edges-for-ids src-id (cdr dsts)
+            (g/graph-edge-add st src-id 'dep d 0 "") (put seen d t) (fx+ ec 1))))))
+
+  ;; Resolve import tokens for one file into unique graph edges.
+  (def- resolve-tok-edges ((src-id i64) (toks (list str)) (stem2i (map str (list i64)))
+                           (sym2i (map str (list i64))) (st g/GraphStore)
+                           (seen (map i64 bool)) (ec i64)) -> (pair g/GraphStore i64)
+    (if (null toks)
+      (cons st ec)
+      (let* ((tk (car toks))
+             (hits (let ((s (get stem2i tk))) (if (not (null s)) s (get sym2i tk))))
+             (r (if (null hits) (vec st seen ec) (add-edges-for-ids src-id hits st seen ec))))
+        (resolve-tok-edges src-id (cdr toks) stem2i sym2i (at r 0) (at r 1) (at r 2)))))
+
+  ;; Walk all files to populate dependency edges in GraphStore.
+  (def- add-all-edges ((files (list rmap/RepoFile)) (p2i (map str i64))
+                       (stem2i (map str (list i64))) (sym2i (map str (list i64)))
+                       (st g/GraphStore) (ec i64)) -> (pair g/GraphStore i64)
+    (if (null files)
+      (cons st ec)
+      (let* ((f (car files))
+             (p (rmap/repofile-path f))
+             (src-id (get p2i p))
+             (toks (extract-import-tokens (rmap/detect-lang p) (rmap/repofile-content f)))
+             (pr (resolve-tok-edges src-id toks stem2i sym2i st (map) ec)))
+        (add-all-edges (cdr files) p2i stem2i sym2i (car pr) (cdr pr)))))
+
+  ;; Build a deterministic CodeGraph backed by AlienDB's pure GraphStore.
+  (def build-codegraph ((files (list rmap/RepoFile))) -> CodeGraph
+    (let* ((sorted (sort-rf-asc files nil))
+           (st0 (g/graph-register-inverse (g/graph-empty) 'dep 'rev-dep))
+           (nd (add-nodes-loop sorted 1 st0 (map) (map) (map) (map) (map)))
+           (ep (add-all-edges sorted (at nd 1) (at nd 4) (at nd 5) (at nd 0) 0)))
+      (make-codegraph (car ep) (at nd 1) (at nd 2) (at nd 3) (at nd 5) (at nd 6) (cdr ep))))
+
+  ;; Find the highest fuzzy-scoring file id matching target, or 0 if none match.
+  (def- fuzzy-best-id ((ids (list i64)) (i2p (map i64 str)) (q str) (best-id i64) (best-sc i64)) -> i64
+    (if (null ids)
+      best-id
+      (let* ((id (car ids))
+             (sc (rmap/fuzzy-score-path q (get i2p id))))
+        (if (fx> sc best-sc)
+          (fuzzy-best-id (cdr ids) i2p q id sc)
+          (fuzzy-best-id (cdr ids) i2p q best-id best-sc)))))
+
+  ;; Resolve a target string to a file id (exact path -> symbol -> fuzzy path), or 0.
+  (def- resolve-target-id ((cg CodeGraph) (target str)) -> i64
+    (let ((exact (get (codegraph-path-to-id cg) target)))
+      (if (not (null exact))
+        exact
+        (let ((syms (get (codegraph-sym-to-ids cg) target)))
+          (if (not (null syms))
+            (car syms)
+            (fuzzy-best-id (map-keys (codegraph-id-to-path cg))
+              (codegraph-id-to-path cg) target 0 0))))))
+
+  ;; Collect neighbor paths from a list of GraphEdges.
+  (def- edge-paths ((es (list g/GraphEdge)) (i2p (map i64 str)) (acc (list str))) -> (list str)
+    (if (null es)
+      (reverse acc)
+      (edge-paths (cdr es) i2p (cons (get i2p (g/graphedge-id2 (car es))) acc))))
+
+  ;; Join strings with ", " bounded cleanly so output never exceeds budget.
+  (def- join-bounded ((xs (list str)) (sb !strbuf) (cur i64) (budget i64) (first bool)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((item (if first (car xs) (cat ", " (car xs))))
+             (nlen (fx+ cur (len item))))
+        (if (fx<= nlen budget)
+          (join-bounded (cdr xs) (strbuf-push-str! sb item) nlen budget nil)
+          (strbuf-to-str sb)))))
+
+  ;; Truncate output string to at most budget bytes.
+  (def- cap-bytes ((s str) (budget i64)) -> str
+    (sub s 0 budget))
+
+  ;; Explore one target file/symbol with bounded hops and strict byte budget.
+  (def codegraph-explore ((cg CodeGraph) (target str) (max-hops i64) (budget-bytes i64)) -> str
+    (let* ((hops (clamp-i64 max-hops 1 3))
+           (bgt (clamp-i64 budget-bytes 256 32768))
+           (id (resolve-target-id cg target)))
+      (if (fx<= id 0)
+        "(target not found)"
+        (let* ((st (codegraph-store cg))
+               (i2p (codegraph-id-to-path cg))
+               (p (get i2p id))
+               (lay (get (codegraph-id-to-layer cg) id))
+               (fin (g/graph-edge-count st id 'rev-dep))
+               (fout (g/graph-edge-count st id 'dep))
+               (out-ps (edge-paths (g/graph-edge-range st id 'dep 0 32) i2p nil))
+               (in-ps (edge-paths (g/graph-edge-range st id 'rev-dep 0 32) i2p nil))
+               (h2-str (if (fx>= hops 2)
+                         (cat " hop2_deps=" (str (g/graph-2hop-neighbors st id 'dep 16 16)))
+                         ""))
+               (hdr (cat "node=" p " layer=" lay
+                         " fan_in=" (str fin) " fan_out=" (str fout) h2-str "\ndeps: "))
+               (d-rem (fx- bgt (fx+ (len hdr) 10)))
+               (deps-s (if (null out-ps) "(none)" (join-bounded out-ps (strbuf-new 128) 0 d-rem t)))
+               (pre2 (cat hdr deps-s "\ncallers: "))
+               (c-rem (fx- bgt (len pre2)))
+               (call-s (if (null in-ps) "(none)" (join-bounded in-ps (strbuf-new 128) 0 c-rem t)))
+               (body (cat pre2 call-s)))
+          (cap-bytes body bgt)))))
+
+  ;; Compare two BlastHits: hop ASC, fan-in DESC, path ASC.
+  (def- blast-before-p ((a BlastHit) (b BlastHit)) -> bool
+    (cond
+      ((fx< (blasthit-hop a) (blasthit-hop b)) t)
+      ((fx> (blasthit-hop a) (blasthit-hop b)) nil)
+      ((fx> (blasthit-fan-in a) (blasthit-fan-in b)) t)
+      ((fx< (blasthit-fan-in a) (blasthit-fan-in b)) nil)
+      (t (str-lt-p (blasthit-path a) (blasthit-path b)))))
+
+  ;; Insert BlastHit in sorted deterministic order.
+  (def- insert-blast ((h BlastHit) (xs (list BlastHit)) (rev (list BlastHit))) -> (list BlastHit)
+    (cond
+      ((null xs) (append (reverse rev) (list h)))
+      ((blast-before-p h (car xs)) (append (reverse rev) (cons h xs)))
+      (t (insert-blast h (cdr xs) (cons (car xs) rev)))))
+
+  ;; Sort BlastHits deterministically.
+  (def- sort-blasts ((xs (list BlastHit)) (acc (list BlastHit))) -> (list BlastHit)
+    (if (null xs) acc (sort-blasts (cdr xs) (insert-blast (car xs) acc nil))))
+
+  ;; Enqueue unvisited reverse-dependency neighbors of node id at hop h.
+  (def- bfs-push-neighbors ((cg CodeGraph) (edges (list g/GraphEdge)) (h i64)
+                            (seen (map i64 bool)) (q (list (pair i64 i64))) (hits (list BlastHit)))
+      -> (tuple (map i64 bool) (list (pair i64 i64)) (list BlastHit))
+    (if (null edges)
+      (vec seen q hits)
+      (let ((nid (g/graphedge-id2 (car edges))))
+        (if (get seen nid)
+          (bfs-push-neighbors cg (cdr edges) h seen q hits)
+          (let* ((st (codegraph-store cg))
+                 (hit (make-blasthit (get (codegraph-id-to-path cg) nid) h
+                        (g/graph-edge-count st nid 'rev-dep)
+                        (g/graph-edge-count st nid 'dep))))
+            (bfs-push-neighbors cg (cdr edges) h (put seen nid t)
+              (append q (list (cons nid h))) (cons hit hits)))))))
+
+  ;; BFS loop expanding upstream callers up to max-hops.
+  (def- bfs-blast-loop ((cg CodeGraph) (q (list (pair i64 i64))) (max-hops i64)
+                        (seen (map i64 bool)) (hits (list BlastHit))) -> (list BlastHit)
+    (if (null q)
+      hits
+      (let* ((cur (car q))
+             (id (car cur))
+             (hop (cdr cur)))
+        (if (fx>= hop max-hops)
+          (bfs-blast-loop cg (cdr q) max-hops seen hits)
+          (let* ((es (g/graph-edge-range (codegraph-store cg) id 'rev-dep 0 64))
+                 (r (bfs-push-neighbors cg es (fx+ hop 1) seen (cdr q) hits)))
+            (bfs-blast-loop cg (at r 1) max-hops (at r 0) (at r 2)))))))
+
+  ;; Compute multi-hop upstream BFS blast radius for seed (clamped hops 1..6).
+  (def codegraph-blast-radius ((cg CodeGraph) (seed str) (max-hops i64)) -> (list BlastHit)
+    (let* ((hops (clamp-i64 max-hops 1 6))
+           (id (resolve-target-id cg seed)))
+      (sort-blasts (bfs-blast-loop cg (list (cons id 0)) hops (put (map) id t) nil) nil)))
+
+  ;; Format blast hits into a compact string strictly within budget-bytes.
+  (def- fmt-blast-loop ((hits (list BlastHit)) (sb !strbuf) (cur i64) (bgt i64)) -> str
+    (if (null hits)
+      (strbuf-to-str sb)
+      (let* ((h (car hits))
+             (ln (cat "  hop=" (str (blasthit-hop h)) " fan_in=" (str (blasthit-fan-in h))
+                      " " (blasthit-path h) "\n"))
+             (nlen (fx+ cur (len ln))))
+        (if (fx> nlen bgt)
+          (strbuf-to-str sb)
+          (fmt-blast-loop (cdr hits) (strbuf-push-str! sb ln) nlen bgt)))))
+
+  ;; Render BFS blast-radius report within strict byte budget.
+  (def format-blast-radius ((cg CodeGraph) (seed str) (max-hops i64) (budget-bytes i64)) -> str
+    (let* ((bgt (clamp-i64 budget-bytes 256 32768))
+           (hits (codegraph-blast-radius cg seed max-hops)))
+      (if (null hits)
+        (cat "blast(" seed "): 0 impacted file(s)")
+        (let ((hdr (cat "blast(" seed "): " (str (len hits)) " impacted file(s)\n")))
+          (cap-bytes (fmt-blast-loop hits (strbuf-push-str! (strbuf-new 256) hdr) (len hdr) bgt) bgt)))))
+
+  ;; Split whitespace-separated query tokens.
+  (def- split-q ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((p0 (skip-ws s i n)))
+      (if (fx>= p0 n)
+        (reverse acc)
+        (let ((p1 (scan-tok s p0 n)))
+          (if (fx= p1 p0)
+            (split-q s (fx+ p0 1) n acc)
+            (split-q s p1 n (cons (sub s p0 p1) acc)))))))
+
+  ;; Score one file path against query tokens.
+  (def- score-file-toks ((toks (list str)) (p str) (acc i64)) -> i64
+    (if (null toks)
+      acc
+      (score-file-toks (cdr toks) p (fx+ acc (rmap/fuzzy-score-path (car toks) p)))))
+
+  ;; Seed initial file scores from fuzzy path matches.
+  (def- seed-scores-loop ((ids (list i64)) (i2p (map i64 str)) (toks (list str))
+                          (sc-m (map i64 i64))) -> (map i64 i64)
+    (if (null ids)
+      sc-m
+      (let* ((id (car ids))
+             (sc (score-file-toks toks (get i2p id) 0)))
+        (seed-scores-loop (cdr ids) i2p toks (if (fx> sc 0) (put sc-m id sc) sc-m)))))
+
+  ;; Add neighbor bonus derived from source score.
+  (def- boost-edges ((es (list g/GraphEdge)) (bonus i64) (sc-m (map i64 i64))) -> (map i64 i64)
+    (if (null es)
+      sc-m
+      (let* ((nid (g/graphedge-id2 (car es)))
+             (prev (get-or sc-m nid 0)))
+        (boost-edges (cdr es) bonus (put sc-m nid (fx+ prev bonus))))))
+
+  ;; Propagate 50% neighbor boost across 1-hop deps and rev-deps of seeded nodes.
+  (def- propagate-loop ((seeds (list i64)) (cg CodeGraph) (base (map i64 i64)) (out (map i64 i64)))
+      -> (map i64 i64)
+    (if (null seeds)
+      out
+      (let* ((id (car seeds))
+             (bonus (fx/ (get-or base id 0) 2))
+             (st (codegraph-store cg)))
+        (if (fx<= bonus 0)
+          (propagate-loop (cdr seeds) cg base out)
+          (let* ((o1 (boost-edges (g/graph-edge-range st id 'dep 0 32) bonus out))
+                 (o2 (boost-edges (g/graph-edge-range st id 'rev-dep 0 32) bonus o1)))
+            (propagate-loop (cdr seeds) cg base o2))))))
+
+  ;; Insert ranked (score . path) descending (tie-break path ASC).
+  (def- insert-ctx-hit ((item (pair i64 str)) (xs (list (pair i64 str))) (rev (list (pair i64 str))))
+      -> (list (pair i64 str))
+    (cond
+      ((null xs) (append (reverse rev) (list item)))
+      ((or (fx> (car item) (car (car xs)))
+           (and (fx= (car item) (car (car xs))) (str-lt-p (cdr item) (cdr (car xs)))))
+       (append (reverse rev) (cons item xs)))
+      (t (insert-ctx-hit item (cdr xs) (cons (car xs) rev)))))
+
+  ;; Build ranked (score . path) list adding bounded fan-in hub bonus.
+  (def- rank-ctx-loop ((ids (list i64)) (cg CodeGraph) (sc-m (map i64 i64))
+                       (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (fin (g/graph-edge-count (codegraph-store cg) id 'rev-dep))
+             (hub-b (let ((b (fx* fin 15))) (if (fx> b 150) 150 b)))
+             (sc (fx+ (get-or sc-m id 0) hub-b))
+             (p (get (codegraph-id-to-path cg) id)))
+        (rank-ctx-loop (cdr ids) cg sc-m (insert-ctx-hit (cons sc p) acc nil)))))
+
+  ;; Format up to max-files context shortlist lines within budget-bytes.
+  (def- fmt-ctx-loop ((items (list (pair i64 str))) (rem i64) (sb !strbuf) (cur i64) (bgt i64)) -> str
+    (if (or (null items) (fx<= rem 0))
+      (strbuf-to-str sb)
+      (let* ((it (car items))
+             (ln (cat (str (car it)) "\t" (cdr it) "\n"))
+             (nlen (fx+ cur (len ln))))
+        (if (fx> nlen bgt)
+          (strbuf-to-str sb)
+          (fmt-ctx-loop (cdr items) (fx- rem 1) (strbuf-push-str! sb ln) nlen bgt)))))
+
+  ;; Return ranked task-shaped file shortlist using fuzzy seeds + 1-hop graph propagation.
+  (def codegraph-task-context ((cg CodeGraph) (query str) (max-files i64) (budget-bytes i64)) -> str
+    (let* ((toks (split-q query 0 (len query) nil))
+           (mf (clamp-i64 max-files 1 50))
+           (bgt (clamp-i64 budget-bytes 256 32768)))
+      (if (null toks)
+        "(empty query)"
+        (let* ((i2p (codegraph-id-to-path cg))
+               (seeded (seed-scores-loop (map-keys i2p) i2p toks (map)))
+               (prop (propagate-loop (map-keys seeded) cg seeded seeded))
+               (ranked (rank-ctx-loop (map-keys prop) cg prop nil)))
+          (if (null ranked)
+            "(no matching context)"
+            (cap-bytes (fmt-ctx-loop ranked mf (strbuf-new 256) 0 bgt) bgt))))))
+
+  ;; Extract cycle slice from DFS stack starting at target-id.
+  (def- extract-cycle ((stk (list i64)) (target-id i64) (i2p (map i64 str)) (acc (list str)))
+      -> (list str)
+    (if (null stk)
+      acc
+      (let* ((cid (car stk))
+             (p (get i2p cid))
+             (acc1 (cons p acc)))
+        (if (fx= cid target-id) acc1 (extract-cycle (cdr stk) target-id i2p acc1)))))
+
+  ;; DFS edge visitor detecting back-edges (capped at 16 cycles).
+  (def- dfs-edges ((cg CodeGraph) (es (list g/GraphEdge)) (stk (list i64))
+                   (color (map i64 i64)) (cycs (list (list str))))
+      -> (pair (map i64 i64) (list (list str)))
+    (if (or (null es) (fx>= (len cycs) 16))
+      (cons color cycs)
+      (let* ((nid (g/graphedge-id2 (car es)))
+             (col (get-or color nid 0)))
+        (cond
+          ((fx= col 1)
+           (let ((c (extract-cycle stk nid (codegraph-id-to-path cg) nil)))
+             (dfs-edges cg (cdr es) stk color (cons c cycs))))
+          ((fx= col 0)
+           (let ((pr (dfs-visit cg nid stk color cycs)))
+             (dfs-edges cg (cdr es) stk (car pr) (cdr pr))))
+          (t (dfs-edges cg (cdr es) stk color cycs))))))
+
+  ;; Visit one node in O(V+E) 3-color DFS for dependency cycle detection.
+  (def- dfs-visit ((cg CodeGraph) (id i64) (stk (list i64))
+                   (color (map i64 i64)) (cycs (list (list str))))
+      -> (pair (map i64 i64) (list (list str)))
+    (let* ((es (g/graph-edge-range (codegraph-store cg) id 'dep 0 64))
+           (pr (dfs-edges cg es (cons id stk) (put color id 1) cycs)))
+      (cons (put (car pr) id 2) (cdr pr))))
+
+  ;; Run bounded cycle detection across all graph node ids.
+  (def- detect-cycles ((cg CodeGraph) (ids (list i64)) (color (map i64 i64))
+                       (cycs (list (list str)))) -> (list (list str))
+    (if (or (null ids) (fx>= (len cycs) 16))
+      (reverse cycs)
+      (let ((id (car ids)))
+        (if (not (fx= (get-or color id 0) 0))
+          (detect-cycles cg (cdr ids) color cycs)
+          (let ((pr (dfs-visit cg id nil color cycs)))
+            (detect-cycles cg (cdr ids) (car pr) (cdr pr)))))))
+
+  ;; Insert hub tuple (path, fan-in, fan-out) sorted fan-in DESC, fan-out DESC, path ASC.
+  (def- insert-hub ((h (tuple str i64 i64)) (xs (list (tuple str i64 i64)))
+                    (rev (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
+    (cond
+      ((null xs) (append (reverse rev) (list h)))
+      ((let ((cur (car xs)))
+         (or (fx> (at h 1) (at cur 1))
+             (and (fx= (at h 1) (at cur 1)) (fx> (at h 2) (at cur 2)))
+             (and (fx= (at h 1) (at cur 1)) (fx= (at h 2) (at cur 2))
+                  (str-lt-p (at h 0) (at cur 0)))))
+       (append (reverse rev) (cons h xs)))
+      (t (insert-hub h (cdr xs) (cons (car xs) rev)))))
+
+  ;; Collect hubs and god-hub smells across all nodes.
+  (def- collect-hubs ((cg CodeGraph) (ids (list i64)) (acc (list (tuple str i64 i64))))
+      -> (list (tuple str i64 i64))
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (st (codegraph-store cg))
+             (h (vec (get (codegraph-id-to-path cg) id)
+                     (g/graph-edge-count st id 'rev-dep)
+                     (g/graph-edge-count st id 'dep))))
+        (collect-hubs cg (cdr ids) (insert-hub h acc nil)))))
+
+  ;; Take first k hub tuples.
+  (def- take-hubs ((xs (list (tuple str i64 i64))) (k i64) (acc (list (tuple str i64 i64))))
+      -> (list (tuple str i64 i64))
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-hubs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Count cross-layer edges from one node's outgoing edges.
+  (def- add-node-layer-edges ((src-lay str) (es (list g/GraphEdge)) (i2l (map i64 str))
+                              (m (map str i64))) -> (map str i64)
+    (if (null es)
+      m
+      (let* ((dl (get i2l (g/graphedge-id2 (car es)))))
+        (if (equal src-lay dl)
+          (add-node-layer-edges src-lay (cdr es) i2l m)
+          (let ((k (cat src-lay "->" dl)))
+            (add-node-layer-edges src-lay (cdr es) i2l (put m k (fx+ (get-or m k 0) 1))))))))
+
+  ;; Aggregate all cross-layer edge counts.
+  (def- build-layer-map ((cg CodeGraph) (ids (list i64)) (m (map str i64))) -> (map str i64)
+    (if (null ids)
+      m
+      (let* ((id (car ids))
+             (sl (get (codegraph-id-to-layer cg) id))
+             (es (g/graph-edge-range (codegraph-store cg) id 'dep 0 64)))
+        (build-layer-map cg (cdr ids) (add-node-layer-edges sl es (codegraph-id-to-layer cg) m)))))
+
+  ;; Convert layer map entries into (from, to, count) tuples and detect bidirectional pairs.
+  (def- decode-layer-edges ((ks (list str)) (m (map str i64))
+                            (acc (list (tuple str str i64))) (smells (list str)))
+      -> (pair (list (tuple str str i64)) (list str))
+    (if (null ks)
+      (cons (reverse acc) (reverse smells))
+      (let* ((k (car ks))
+             (arr (string-find k "->" 0))
+             (l1 (sub k 0 arr))
+             (l2 (sub k (fx+ arr 2) (len k)))
+             (cnt (get m k))
+             (rev-k (cat l2 "->" l1))
+             (bi-smell (and (has m rev-k) (str-lt-p l1 l2)))
+             (sm1 (if bi-smell (cons (cat "bidirectional-layer: " l1 " <-> " l2) smells) smells)))
+        (decode-layer-edges (cdr ks) m (cons (vec l1 l2 cnt) acc) sm1))))
+
+  ;; Collect god-hub smells for hubs with fan-in >= 8 or fan-out >= 12.
+  (def- collect-hub-smells ((hubs (list (tuple str i64 i64))) (acc (list str))) -> (list str)
+    (if (null hubs)
+      (reverse acc)
+      (let ((h (car hubs)))
+        (if (or (fx>= (at h 1) 8) (fx>= (at h 2) 12))
+          (collect-hub-smells (cdr hubs)
+            (cons (cat "god-hub: " (at h 0) " (in=" (str (at h 1)) ",out=" (str (at h 2)) ")") acc))
+          (collect-hub-smells (cdr hubs) acc)))))
+
+  ;; Run architectural audit returning cycles, top hubs, layer coupling, and smells.
+  (def codegraph-arch-audit ((cg CodeGraph) (max-hubs i64)) -> ArchAudit
+    (let* ((ids (map-keys (codegraph-id-to-path cg)))
+           (cycs (detect-cycles cg ids (map) nil))
+           (all-hubs (collect-hubs cg ids nil))
+           (hubs (take-hubs all-hubs (clamp-i64 max-hubs 1 50) nil))
+           (lm (build-layer-map cg ids (map)))
+           (lpr (decode-layer-edges (map-keys lm) lm nil nil))
+           (cyc-sm (if (null cycs) nil (list (cat "cyclic-dependency: " (str (len cycs)) " cycle(s)"))))
+           (smells (append cyc-sm (append (collect-hub-smells all-hubs nil) (cdr lpr)))))
+      (make-archaudit (codegraph-file-count cg) (codegraph-edge-count cg)
+        cycs hubs (car lpr) smells)))
+
+  ;; Format hub lines for audit summary.
+  (def- fmt-hubs ((hubs (list (tuple str i64 i64))) (sb !strbuf)) -> str
+    (if (null hubs)
+      (strbuf-to-str sb)
+      (let ((h (car hubs)))
+        (fmt-hubs (cdr hubs)
+          (strbuf-push-str! sb
+            (cat "  hub: " (at h 0) " in=" (str (at h 1)) " out=" (str (at h 2)) "\n"))))))
+
+  ;; Format smell lines for audit summary.
+  (def- fmt-smells ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (fmt-smells (cdr xs) (strbuf-push-str! sb (cat "  smell: " (car xs) "\n")))))
+
+  ;; Render ArchAudit summary within budget-bytes.
+  (def format-arch-audit ((aud ArchAudit) (budget-bytes i64)) -> str
+    (let* ((bgt (clamp-i64 budget-bytes 256 32768))
+           (hdr (cat "codegraph audit: files=" (str (archaudit-files aud))
+                     " edges=" (str (archaudit-edges aud))
+                     " cycles=" (str (len (archaudit-cycles aud)))
+                     " smells=" (str (len (archaudit-smells aud))) "\n"))
+           (body (cat hdr
+                      (fmt-hubs (archaudit-hubs aud) (strbuf-new 128))
+                      (fmt-smells (archaudit-smells aud) (strbuf-new 128)))))
+      (cap-bytes body bgt)))
+
+  ;; Collect directed edge keys "src->dst" from a CodeGraph.
+  (def- edge-key-set ((cg CodeGraph) (ids (list i64)) (acc (map str bool))) -> (map str bool)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (sp (get (codegraph-id-to-path cg) id))
+             (es (g/graph-edge-range (codegraph-store cg) id 'dep 0 64)))
+        (edge-key-set cg (cdr ids) (insert-ek-loop sp es (codegraph-id-to-path cg) acc)))))
+
+  ;; Insert "src->dst" edge keys for one source node.
+  (def- insert-ek-loop ((sp str) (es (list g/GraphEdge)) (i2p (map i64 str)) (acc (map str bool)))
+      -> (map str bool)
+    (if (null es)
+      acc
+      (insert-ek-loop sp (cdr es) i2p (put acc (cat sp "->" (get i2p (g/graphedge-id2 (car es)))) t))))
+
+  ;; Count keys in a absent from b.
+  (def- count-diff-keys ((ks (list str)) (other (map str bool)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (count-diff-keys (cdr ks) other (if (get other (car ks)) acc (fx+ acc 1)))))
+
+  ;; Convert path-to-id keys into a bool map.
+  (def- path-set ((cg CodeGraph) (ks (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc (path-set cg (cdr ks) (put acc (car ks) t))))
+
+  ;; Compute structural GraphDelta between before and after CodeGraph snapshots.
+  (def codegraph-diff ((before CodeGraph) (after CodeGraph)) -> GraphDelta
+    (let* ((bf-s (path-set before (map-keys (codegraph-path-to-id before)) (map)))
+           (af-s (path-set after (map-keys (codegraph-path-to-id after)) (map)))
+           (af (count-diff-keys (map-keys af-s) bf-s 0))
+           (rf (count-diff-keys (map-keys bf-s) af-s 0))
+           (be-s (edge-key-set before (map-keys (codegraph-id-to-path before)) (map)))
+           (ae-s (edge-key-set after (map-keys (codegraph-id-to-path after)) (map)))
+           (ae (count-diff-keys (map-keys ae-s) be-s 0))
+           (re (count-diff-keys (map-keys be-s) ae-s 0))
+           (bc (len (detect-cycles before (map-keys (codegraph-id-to-path before)) (map) nil)))
+           (ac (len (detect-cycles after (map-keys (codegraph-id-to-path after)) (map) nil)))
+           (nc (fx- ac bc))
+           (sum (cat "delta: files=+" (str af) "/-" (str rf)
+                     " edges=+" (str ae) "/-" (str re)
+                     " cycles=" (if (fx>= nc 0) "+" "") (str nc))))
+      (make-graphdelta af rf ae re nc sum))))

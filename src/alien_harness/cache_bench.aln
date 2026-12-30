@@ -1,0 +1,905 @@
+;;; src/alien_harness/cache_bench.aln -- Pure-Alien DeepSeek context-cache benchmark suite
+;;; Provides a deterministic 64-token (256-byte) block-aligned prefix KV cache simulator over
+;;; loopback HTTP/1.1 chunked SSE plus an optional live HTTPS/TLS 1.3 benchmark mode.
+
+(module alien_harness.cache_bench
+  (export run-cache-bench-offline run-cache-bench)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import acr_net :as net)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.llm_cost :as lcost)
+
+  ;; Accumulated token and timing metrics for one cache-benchmark scenario.
+  (struct BenchAgg
+    (turns i64)
+    (in-miss i64)
+    (cache-hit i64)
+    (out-tok i64)
+    (elapsed-us i64)
+    (cost-micro i64))
+
+  ;; Messages for the KV simulator stats collector actor.
+  (data SimStatsMsg
+    (SimDone (bad400 i64) (busts i64))
+    (SimGet (reply (pid (pair i64 i64)))))
+
+  ;; Configuration bundle for the loopback KV cache simulator actor.
+  (struct SimCfg
+    (req-reasoning bool)
+    (tool-rounds i64)
+    (anthropic bool)
+    (stop-on-final bool))
+
+  ;; Return an empty BenchAgg accumulator.
+  (def- bench-agg-empty () -> BenchAgg
+    (make-benchagg 0 0 0 0 0 0))
+
+  ;; Add one completed turn's counters into BenchAgg.
+  (def- bench-agg-add ((a BenchAgg) (im i64) (ch i64) (ot i64) (us i64) (cm i64)) -> BenchAgg
+    (make-benchagg
+      (fx+ (benchagg-turns a) 1)
+      (fx+ (benchagg-in-miss a) im)
+      (fx+ (benchagg-cache-hit a) ch)
+      (fx+ (benchagg-out-tok a) ot)
+      (fx+ (benchagg-elapsed-us a) us)
+      (fx+ (benchagg-cost-micro a) cm)))
+
+  ;; Sum two BenchAgg accumulators into a combined total.
+  (def- bench-agg-merge ((a BenchAgg) (b BenchAgg)) -> BenchAgg
+    (make-benchagg
+      (fx+ (benchagg-turns a) (benchagg-turns b))
+      (fx+ (benchagg-in-miss a) (benchagg-in-miss b))
+      (fx+ (benchagg-cache-hit a) (benchagg-cache-hit b))
+      (fx+ (benchagg-out-tok a) (benchagg-out-tok b))
+      (fx+ (benchagg-elapsed-us a) (benchagg-elapsed-us b))
+      (fx+ (benchagg-cost-micro a) (benchagg-cost-micro b))))
+
+  ;; Repeat string s into string builder sb a fixed number of times.
+  (def- repeat-str ((s str) (times i64) (sb !strbuf)) -> str
+    (if (fx<= times 0)
+      (strbuf-to-str sb)
+      (repeat-str s (fx- times 1) (strbuf-push-str! sb s))))
+
+  ;; Build a deterministic ~8 KiB system prompt for offline prefix-cache benchmarks.
+  (def- build-offline-sys-prompt () -> str
+    (let ((para (cat "You are Alien Harness running a deterministic DeepSeek context-cache benchmark. "
+                     "Always keep system instructions, tool schemas, and prior history stable at the "
+                     "prefix so disk-backed KV cache blocks align on 64-token boundaries. ")))
+      (repeat-str para 36 (strbuf-new 8600))))
+
+  ;; Build a deterministic ~1,200-token system prompt (~4,800 bytes) for live cache benchmarks.
+  (def- build-live-sys-prompt () -> str
+    (let ((para (cat "You are Alien Harness running a live prefix-cache efficiency benchmark. "
+                     "Preserve stable instructions at the beginning of every turn so provider "
+                     "context caching achieves maximum hit rates on multi-turn follow-ups. "
+                     "Answer in one concise sentence without extra formatting. ")))
+      (repeat-str para 18 (strbuf-new 5200))))
+
+  ;; Compute exact longest common prefix byte length between strings a and b.
+  (def- lcp-bytes-loop ((a str) (b str) (i i64) (lim i64)) -> i64
+    (cond
+      ((fx>= i lim) i)
+      ((not (fx= (byte a i) (byte b i))) i)
+      (t (lcp-bytes-loop a b (fx+ i 1) lim))))
+
+  ;; Return the maximum longest common prefix byte length of key against all cached prefixes.
+  (def- max-lcp-bytes ((key str) (prefixes (list str)) (best i64)) -> i64
+    (if (null prefixes)
+      best
+      (let* ((p (car prefixes))
+             (lim (if (fx< (len key) (len p)) (len key) (len p)))
+             (cur (lcp-bytes-loop key p 0 lim)))
+        (max-lcp-bytes key (cdr prefixes) (if (fx> cur best) cur best)))))
+
+  ;; Retain at most k leading strings in a list (bounded simulator cache).
+  (def- take-strs ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-strs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Remove all occurrences of needle from s (strips non-token cache_control metadata).
+  (def- strip-substr-loop ((s str) (needle str) (pos i64) (sb !strbuf)) -> str
+    (let ((hit (string-find s needle pos)))
+      (if (fx< hit 0)
+        (strbuf-to-str (strbuf-push-str! sb (sub s pos (len s))))
+        (strip-substr-loop s needle (fx+ hit (len needle))
+          (strbuf-push-str! sb (sub s pos hit))))))
+
+  ;; Extract the cacheable JSON prefix slice starting at "system":, "tools":[, or "messages":[.
+  (def- extract-cache-key ((body str)) -> str
+    (let* ((si (string-find body "\"system\":" 0))
+           (ti (string-find body "\"tools\":[" 0))
+           (mi (string-find body "\"messages\":[" 0))
+           (raw (cond
+                  ((fx>= si 0) (sub body si (len body)))
+                  ((fx>= ti 0) (sub body ti (len body)))
+                  ((fx>= mi 0) (sub body mi (len body)))
+                  (t body))))
+      (strip-substr-loop raw ",\"cache_control\":{\"type\":\"ephemeral\"}" 0
+        (strbuf-new (len raw)))))
+
+  ;; Parse Content-Length header integer value from raw HTTP request headers (0 if absent).
+  (def- parse-cl-header ((head str)) -> i64
+    (let* ((low (string-downcase head))
+           (pos (string-find low "content-length:" 0)))
+      (if (fx< pos 0)
+        0
+        (let* ((s0 (fx+ pos 15))
+               (eol0 (string-find low "\r\n" s0))
+               (eol (if (fx< eol0 0) (len low) eol0)))
+          (parse-dec-trim low s0 eol 0)))))
+
+  ;; Skip ASCII spaces/tabs and parse non-negative decimal digits in s[i..n).
+  (def- parse-dec-trim ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (parse-dec-trim s (fx+ i 1) n acc))
+          ((and (fx>= b 48) (fx<= b 57)) (parse-dec-trim s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
+          (t acc)))))
+
+  ;; Read full HTTP request headers and Content-Length body from client socket fd.
+  (def- read-http-req ((fd i64) (buf str)) -> str !io
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (if (fx>= sep 0)
+        (let* ((head (sub buf 0 sep))
+               (need (fx+ (fx+ sep 4) (parse-cl-header head))))
+          (if (fx>= (len buf) need)
+            buf
+            (let ((c (net/acr-tcp-read-opt fd 16384 3000)))
+              (if (or (null c) (fx= (len c) 0)) buf (read-http-req fd (cat buf c))))))
+        (let ((c (net/acr-tcp-read-opt fd 16384 3000)))
+          (if (or (null c) (fx= (len c) 0)) buf (read-http-req fd (cat buf c)))))))
+
+  ;; Extract HTTP request body string following CRLFCRLF.
+  (def- extract-http-body ((raw str)) -> str
+    (let ((sep (string-find raw "\r\n\r\n" 0)))
+      (if (fx< sep 0) "" (sub raw (fx+ sep 4) (len raw)))))
+
+  ;; Convert non-negative integer to lowercase hexadecimal string.
+  (def- int->hex-loop ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc
+      (let ((d (fxmod n 16)))
+        (int->hex-loop (fx/ n 16) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+  ;; Encode one HTTP/1.1 chunked transfer frame.
+  (def- http-chunk ((s str)) -> str
+    (cat (if (fx<= (len s) 0) "0" (int->hex-loop (len s) "")) "\r\n" s "\r\n"))
+
+  ;; Check whether all OpenAI assistant messages with tool_calls carry reasoning_content.
+  (def- (check-msgs-reasoning v) ((arr (vec v)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((el (at arr i)))
+        (if (not (mapp el))
+          (check-msgs-reasoning arr (fx+ i 1) n)
+          (let* ((role (js/json-get-str el "role" ""))
+                 (tcs (get el "tool_calls"))
+                 (rc (js/json-get-str el "reasoning_content" ""))
+                 (need (and (equal role "assistant") (vecp tcs) (fx> (len tcs) 0))))
+            (if (and need (fx= (len rc) 0))
+              nil
+              (check-msgs-reasoning arr (fx+ i 1) n)))))))
+
+  ;; Count role=="tool" messages in parsed OpenAI JSON messages array.
+  (def- (count-tool-msgs v) ((arr (vec v)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((el (at arr i))
+             (is-t (and (mapp el) (equal (js/json-get-str el "role" "") "tool"))))
+        (count-tool-msgs arr (fx+ i 1) n (if is-t (fx+ acc 1) acc)))))
+
+  ;; Inspect incoming OpenAI DeepSeek request body, returning #(reasoning-ok tool-msg-count).
+  (def- inspect-deepseek-body ((body str)) -> (pair bool i64)
+    (let ((pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (cons nil 0)
+        (let ((ms (get (cdr pr) "messages")))
+          (if (not (vecp ms))
+            (cons t 0)
+            (cons (check-msgs-reasoning ms 0 (len ms)) (count-tool-msgs ms 0 (len ms) 0)))))))
+
+  ;; Check whether an Anthropic content block array contains type want with required field.
+  (def- (anthro-has-block v) ((arr (vec v)) (i i64) (n i64) (want str) (req1 str) (req2 str)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((el (at arr i)))
+        (if (and (mapp el) (equal (js/json-get-str el "type" "") want))
+          (let ((ok1 (or (fx= (len req1) 0) (fx> (len (js/json-get-str el req1 "")) 0)))
+                (ok2 (or (fx= (len req2) 0) (fx> (len (js/json-get-str el req2 "")) 0))))
+            (if (and ok1 ok2) t (anthro-has-block arr (fx+ i 1) n want req1 req2)))
+          (anthro-has-block arr (fx+ i 1) n want req1 req2)))))
+
+  ;; Count tool_result content blocks inside one Anthropic message content array.
+  (def- (count-anthro-tr v) ((arr (vec v)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((el (at arr i))
+             (is-tr (and (mapp el) (equal (js/json-get-str el "type" "") "tool_result"))))
+        (count-anthro-tr arr (fx+ i 1) n (if is-tr (fx+ acc 1) acc)))))
+
+  ;; Walk Anthropic messages checking thinking+signature on assistant tool_use turns and counting tool_results.
+  (def- (inspect-anthro-msgs v) ((arr (vec v)) (i i64) (n i64) (ok bool) (tr-cnt i64)) -> (pair bool i64)
+    (if (fx>= i n)
+      (cons ok tr-cnt)
+      (let ((el (at arr i)))
+        (if (not (mapp el))
+          (inspect-anthro-msgs arr (fx+ i 1) n ok tr-cnt)
+          (let ((role (js/json-get-str el "role" ""))
+                (cnt (get el "content")))
+            (if (not (vecp cnt))
+              (inspect-anthro-msgs arr (fx+ i 1) n ok tr-cnt)
+              (let* ((tr2 (fx+ tr-cnt (count-anthro-tr cnt 0 (len cnt) 0)))
+                     (has-tu (and (equal role "assistant")
+                                  (anthro-has-block cnt 0 (len cnt) "tool_use" "" "")))
+                     (has-th (if has-tu
+                               (anthro-has-block cnt 0 (len cnt) "thinking" "thinking" "signature")
+                               t)))
+                (inspect-anthro-msgs arr (fx+ i 1) n (and ok has-th) tr2))))))))
+
+  ;; Inspect incoming Anthropic Messages request body, returning #(thinking-sig-ok tool-result-count).
+  (def- inspect-anthro-body ((body str)) -> (pair bool i64)
+    (let ((pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (cons nil 0)
+        (let ((ms (get (cdr pr) "messages")))
+          (if (not (vecp ms))
+            (cons t 0)
+            (inspect-anthro-msgs ms 0 (len ms) t 0))))))
+
+  ;; Format a DeepSeek OpenAI-dialect chunked HTTP/1.1 SSE response with exact cache counters.
+  (def- format-ds-sse-resp ((hit i64) (miss i64) (out-tok i64) (reasoning str)
+                            (content str) (tool-id str) (tool-name str) (tool-args str)) -> str
+    (let* ((pt (fx+ hit miss))
+           (c-think (if (fx> (len reasoning) 0)
+                      (cat "data: {\"choices\":[{\"delta\":{\"reasoning_content\":"
+                           (js/json-quote-str reasoning) "}}]}\n\n")
+                      ""))
+           (c-main (if (fx> (len tool-id) 0)
+                     (cat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":"
+                          (js/json-quote-str tool-id) ",\"function\":{\"name\":"
+                          (js/json-quote-str tool-name) ",\"arguments\":"
+                          (js/json-quote-str tool-args) "}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+                     (cat "data: {\"choices\":[{\"delta\":{\"content\":"
+                          (js/json-quote-str content) "},\"finish_reason\":\"stop\"}]}\n\n")))
+           (c-usage (cat "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":" (str pt)
+                         ",\"completion_tokens\":" (str out-tok)
+                         ",\"prompt_cache_hit_tokens\":" (str hit)
+                         ",\"prompt_cache_miss_tokens\":" (str miss)
+                         ",\"prompt_tokens_details\":{\"cached_tokens\":" (str hit) "}}}\n\n"
+                         "data: [DONE]\n\n")))
+      (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+           (if (fx> (len c-think) 0) (http-chunk c-think) "")
+           (http-chunk c-main)
+           (http-chunk c-usage)
+           "0\r\n\r\n")))
+
+  ;; Format an Anthropic Messages chunked HTTP/1.1 SSE response with thinking + signature_delta.
+  (def- format-anthro-sse-resp ((hit i64) (miss i64) (out-tok i64) (reasoning str) (sig str)
+                                (content str) (tool-id str) (tool-name str) (tool-args str)
+                                (msg-idx i64)) -> str
+    (let* ((e-start (cat "event: message_start\ndata: {\"type\":\"message_start\",\"message\":"
+                         "{\"id\":\"msg_" (str msg-idx) "\",\"type\":\"message\",\"role\":\"assistant\","
+                         "\"content\":[],\"model\":\"deepseek-chat\",\"usage\":{\"input_tokens\":"
+                         (str miss) ",\"output_tokens\":0,\"cache_read_input_tokens\":" (str hit)
+                         ",\"cache_creation_input_tokens\":0}}}\n\n"))
+           (has-r (fx> (len reasoning) 0))
+           (bi (if has-r 1 0))
+           (e-think (if has-r
+                      (cat "event: content_block_start\ndata: {\"type\":\"content_block_start\","
+                           "\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"
+                           "event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+                           "\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":"
+                           (js/json-quote-str reasoning) "}}\n\n"
+                           (if (fx> (len sig) 0)
+                             (cat "event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+                                  "\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":"
+                                  (js/json-quote-str sig) "}}\n\n")
+                             "")
+                           "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+                      ""))
+           (e-main (if (fx> (len tool-id) 0)
+                     (cat "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                          (str bi) ",\"content_block\":{\"type\":\"tool_use\",\"id\":"
+                          (js/json-quote-str tool-id) ",\"name\":" (js/json-quote-str tool-name)
+                          ",\"input\":{}}}\n\n"
+                          "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                          (str bi) ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+                          (js/json-quote-str tool-args) "}}\n\n"
+                          "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+                          (str bi) "}\n\n")
+                     (cat "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                          (str bi) ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                          "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                          (str bi) ",\"delta\":{\"type\":\"text_delta\",\"text\":"
+                          (js/json-quote-str content) "}}\n\n"
+                          "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+                          (str bi) "}\n\n")))
+           (stop-r (if (fx> (len tool-id) 0) "tool_use" "end_turn"))
+           (e-end (cat "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+                       (js/json-quote-str stop-r) "},\"usage\":{\"output_tokens\":" (str out-tok) "}}\n\n"
+                       "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")))
+      (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+           (http-chunk e-start)
+           (if has-r (http-chunk e-think) "")
+           (http-chunk e-main)
+           (http-chunk e-end)
+           "0\r\n\r\n")))
+
+  ;; Collector actor recording final simulator 400-error and cache-bust counters.
+  (def- sim-stats-actor () -> bool !actors
+    (let ((st (recv-match ((SimDone b4 bu) (cons b4 bu)))))
+      (recv-match ((SimGet r) (send r st) t))))
+
+  ;; Query final #(bad400-cnt bust-cnt) from a finished simulator stats actor.
+  (def- sim-fetch-stats ((sp (pid SimStatsMsg))) -> (pair i64 i64) !actors
+    (let (((me (pid (pair i64 i64))) (self)))
+      (send sp (SimGet me))
+      (recv)))
+
+  ;; Build an HTTP 400 Bad Request response for missing reasoning/thinking replay.
+  (def- build-sim-400 ((anthropic bool)) -> str
+    (let ((eb (if anthropic
+                "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Missing thinking block in assistant message\"}}"
+                "{\"error\":{\"message\":\"Missing reasoning_content field in assistant message\"}}")))
+      (cat "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: "
+           (str (len eb)) "\r\n\r\n" eb)))
+
+  ;; Serve requests on a 64-token (256-byte) block-aligned KV cache simulator with bust tracking.
+  (def- kv-sim-ex-loop ((lfd i64) (prefixes (list str)) (reqs-left i64) (scfg SimCfg)
+                        (turn-num i64) (prev-hit i64) (bad400-cnt i64) (bust-cnt i64)
+                        (sp (pid SimStatsMsg))) -> bool (!io !actors)
+    (if (fx<= reqs-left 0)
+      (progn (net/acr-tcp-close lfd) (send sp (SimDone bad400-cnt bust-cnt)) (fx= bad400-cnt 0))
+      (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+        (if (null cfd)
+          (progn (net/acr-tcp-close lfd) (send sp (SimDone bad400-cnt bust-cnt)) nil)
+          (let* ((raw (read-http-req cfd ""))
+                 (body (extract-http-body raw))
+                 (anthro (simcfg-anthropic scfg))
+                 (info (if anthro (inspect-anthro-body body) (inspect-deepseek-body body)))
+                 (r-ok (or (not (simcfg-req-reasoning scfg)) (car info)))
+                 (tc-seen (cdr info)))
+            (if (not r-ok)
+              (let ((b42 (fx+ bad400-cnt 1)))
+                (net/acr-tcp-write-opt cfd (build-sim-400 anthro) 3000)
+                (net/acr-tcp-close cfd)
+                (if (simcfg-stop-on-final scfg)
+                  (progn (net/acr-tcp-close lfd) (send sp (SimDone b42 bust-cnt)) nil)
+                  (kv-sim-ex-loop lfd prefixes (fx- reqs-left 1) scfg (fx+ turn-num 1) prev-hit b42 bust-cnt sp)))
+              (let* ((key (extract-cache-key body))
+                     (raw-pt (fx/ (len key) 4))
+                     (pt (if (fx< raw-pt 64) 64 raw-pt))
+                     (lcp (max-lcp-bytes key prefixes 0))
+                     (blk-hit (fx* (fx/ lcp 256) 64))
+                     (hit (if (fx> blk-hit pt) pt blk-hit))
+                     (miss (fx- pt hit))
+                     (busted (and (fx>= turn-num 2) (fx< hit prev-hit)))
+                     (bust2 (if busted (fx+ bust-cnt 1) bust-cnt))
+                     (tr (simcfg-tool-rounds scfg))
+                     (need-tool (and (fx> tr 0) (fx< tc-seen tr)))
+                     (tidx (fx+ tc-seen 1))
+                     (r-txt
+                       (cond
+                         (need-tool (cat "ds-sim-thought-round-" (str tidx)))
+                         ((simcfg-req-reasoning scfg) "ds-sim-final-thought")
+                         (t "")))
+                     (sig (if (fx> (len r-txt) 0) (cat "ds-sig-round-" (str tidx)) ""))
+                     (resp
+                       (cond
+                         (anthro
+                          (if need-tool
+                            (format-anthro-sse-resp hit miss 48 r-txt sig ""
+                              (cat "ds-tc-" (str tidx)) "read"
+                              (cat "{\"path\":\"file-" (str tidx) ".aln\"}") tidx)
+                            (format-anthro-sse-resp hit miss 32 r-txt sig
+                              (cat "sim-reply-ok-" (str tidx)) "" "" "" tidx)))
+                         (need-tool
+                          (format-ds-sse-resp hit miss 48 r-txt ""
+                            (cat "ds-tc-" (str tidx)) "read"
+                            (cat "{\"path\":\"file-" (str tidx) ".aln\"}")))
+                         (t
+                          (format-ds-sse-resp hit miss 32 r-txt
+                            (cat "sim-reply-ok-" (str tidx)) "" "" ""))))
+                     (prefixes2 (take-strs (cons key prefixes) 64 nil)))
+                (net/acr-tcp-write-opt cfd resp 3000)
+                (net/acr-tcp-close cfd)
+                (if (and (simcfg-stop-on-final scfg) (not need-tool))
+                  (progn (net/acr-tcp-close lfd) (send sp (SimDone bad400-cnt bust2)) (fx= bad400-cnt 0))
+                  (kv-sim-ex-loop lfd prefixes2 (fx- reqs-left 1) scfg
+                    (fx+ turn-num 1) hit bad400-cnt bust2 sp)))))))))
+
+  ;; Start an extended loopback KV cache simulator, returning #(port stats-pid).
+  (def- start-kv-sim-ex ((reqs i64) (scfg SimCfg)) -> (pair i64 (pid SimStatsMsg)) (!io !actors)
+    (let ((sp (spawn (lambda () -> bool (sim-stats-actor)) nil))
+          (lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        (cons -1 sp)
+        (let ((lfd (car lp))
+              (port (cdr lp)))
+          (spawn (lambda () -> bool (kv-sim-ex-loop lfd nil reqs scfg 1 0 0 0 sp)) nil)
+          (cons port sp)))))
+
+  ;; Start a loopback KV cache simulator server, returning its ephemeral port (or -1 on failure).
+  (def- start-kv-sim ((reqs i64) (req-reasoning bool) (tool-rounds i64)) -> i64 (!io !actors)
+    (car (start-kv-sim-ex reqs (make-simcfg req-reasoning tool-rounds nil nil))))
+
+  ;; Run n streaming turns against a loopback simulator with optional per-turn volatile system prefix.
+  (def- run-sim-turns ((base str) (model str) (sys-base str) (volatile bool) (specs (list tools/ToolSpec))
+                       (hist (list llm/ChatMsg)) (turn i64) (total i64) (agg BenchAgg) (label str))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (if (fx> turn total)
+      (res/Ok agg)
+      (let* ((sys-p (if volatile (cat "nonce=" (str turn) ":" sys-base) sys-base))
+             (cfg (llm/make-llmconfig "deepseek" model "sk-bench-sim" base 256 5000 sys-p 4))
+             (u-msg (llm/make-chatmsg "user" (cat "Benchmark turn " (str turn) ": summarize prefix status.") "" "" nil))
+             (hist1 (append hist (list u-msg)))
+             (t0 (sys-time-ns))
+             (sr (llm/stream-llm-completion-ex cfg hist1 specs
+                   (lambda ((_d llm/StreamDelta)) t) (lambda () nil) (llm/default-llm-ext-opts)))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (match sr
+          ((res/Err e) (res/Err (llm/llm-error-msg e)))
+          ((res/Ok acc)
+           (let* ((im (llm/sseacc-in-tokens acc))
+                  (ch (llm/sseacc-cache-read acc))
+                  (ot (llm/sseacc-out-tokens acc))
+                  (bps (lcost/cache-hit-rate-bps im ch 0))
+                  (cm (llm/estimate-turn-cost-micro-usd "deepseek" model im ot ch 0))
+                  (a-msg (llm/make-chatmsg "assistant" (llm/sseacc-text acc) "" "" nil)))
+             (if (fx> (len label) 0)
+               (print (cat "  " label " turn " (str turn)
+                           ": in_miss=" (str im) " cache_hit=" (str ch)
+                           " out=" (str ot) " hit_rate=" (lcost/format-bps-pct bps)
+                           " lat_us=" (str us) " cost=" (lcost/format-micro-usd cm)))
+               t)
+             (run-sim-turns base model sys-base volatile specs
+               (append hist1 (list a-msg)) (fx+ turn 1) total
+               (bench-agg-add agg im ch ot us cm) label)))))))
+
+  ;; Print cost and savings comparison for a given DeepSeek model over BenchAgg token totals.
+  (def- print-model-cost-cmp ((model str) (agg BenchAgg)) -> bool !io
+    (let* ((im (benchagg-in-miss agg))
+           (ch (benchagg-cache-hit agg))
+           (ot (benchagg-out-tok agg))
+           (actual (llm/estimate-turn-cost-micro-usd "deepseek" model im ot ch 0))
+           (baseline (llm/estimate-turn-cost-micro-usd "deepseek" model (fx+ im ch) ot 0 0))
+           (saved (lcost/estimate-cache-savings-micro "deepseek" model 0 0 ch))
+           (sav-bps (if (fx<= baseline 0) 0 (lcost/clamp-i64 (fx/ (fx* saved 10000) baseline) 10000))))
+      (print (cat "  model=" model
+                  " actual=" (lcost/format-micro-usd actual)
+                  " uncached_baseline=" (lcost/format-micro-usd baseline)
+                  " saved=" (lcost/format-micro-usd saved)
+                  " (" (lcost/format-bps-pct sav-bps) ")"))
+      t))
+
+  ;; Build a deterministic 42-message conversation history for post-compaction cache recovery benchmark.
+  (def- build-hist-42 ((i i64) (n i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (fx> i n)
+      (reverse acc)
+      (let ((role (if (fx= (fxmod i 2) 1) "user" "assistant"))
+            (body (cat "Historical message " (str i) " discussing actor supervision, WAL fencing, "
+                       "prefix caching, and deterministic benchmark telemetry across turns.")))
+        (build-hist-42 (fx+ i 1) n (cons (llm/make-chatmsg role body "" "" nil) acc)))))
+
+  ;; Build deterministic ~400-byte simulated file payload for long-horizon tool benchmarks.
+  (def- build-sim-file-payload ((tag str)) -> str
+    (cat "// Fixture " tag " deterministic module body\n"
+         "fn step_01(x: i64) -> i64 { return (x + 101) * 3; }\n"
+         "fn step_02(x: i64) -> i64 { return (x + 202) * 3; }\n"
+         "fn step_03(x: i64) -> i64 { return (x + 303) * 3; }\n"
+         "fn step_04(x: i64) -> i64 { return (x + 404) * 3; }\n"
+         "fn step_05(x: i64) -> i64 { return (x + 505) * 3; }\n"
+         "fn step_06(x: i64) -> i64 { return (x + 606) * 3; }\n"))
+
+  ;; Run Scenario 1: cold -> warm 5-turn prefix cache benchmark with multi-model pricing comparison.
+  (def- run-scenario-1 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 1] Cold -> Warm Multi-Turn Prefix Cache (5 turns, ~8 KiB system + tools):")
+    (let ((port (start-kv-sim 5 nil 0)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 1")
+        (match (run-sim-turns (cat "http://127.0.0.1:" (str port)) "deepseek-chat" sys-p nil specs nil 1 5
+                 (bench-agg-empty) "S1")
+          ((res/Err e) (res/Err e))
+          ((res/Ok agg)
+           (let ((bps (lcost/cache-hit-rate-bps (benchagg-in-miss agg) (benchagg-cache-hit agg) 0)))
+             (print (cat "  summary: cache_hit_rate=" (lcost/format-bps-pct bps)
+                         " total_in_miss=" (str (benchagg-in-miss agg))
+                         " total_cache_hit=" (str (benchagg-cache-hit agg))))
+             (print-model-cost-cmp "deepseek-chat" agg)
+             (print-model-cost-cmp "deepseek-flash" agg)
+             (print-model-cost-cmp "deepseek-v4-pro" agg)
+             (res/Ok agg)))))))
+
+  ;; Run Scenario 2: deepseek-reasoner 3-round tool loop against strict reasoning_content 400 guard.
+  (def- run-scenario-2 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 2] DeepSeek Reasoner + Multi-Turn Tool Loop (3 tool rounds, strict reasoning_content):")
+    (let ((port (start-kv-sim 4 t 3)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 2")
+        (let* ((cfg (llm/make-llmconfig "deepseek" "deepseek-reasoner" "sk-bench-sim"
+                      (cat "http://127.0.0.1:" (str port)) 256 5000 sys-p 6))
+               (t0 (sys-time-ns))
+               (mpr (llm/run-agent-loop-ex cfg nil "Run 3 read rounds and finish." specs
+                      (lambda ((_d llm/StreamDelta)) t)
+                      (lambda ((tc tools/ToolCall))
+                        (tools/make-toolresult (tools/toolcall-id tc) t "file content line ok" nil))
+                      (lambda () nil)
+                      (lambda () nil)
+                      (lambda ((_p str) (_m str) (_w str)) nil)
+                      (llm/default-llm-ext-opts)))
+               (us (fx/ (fx- (sys-time-ns) t0) 1000))
+               (out (car mpr))
+               (cs (cdr mpr)))
+          (if (not (llm/agentturnoutcome-ok out))
+            (res/Err (cat "scenario 2 failed: " (llm/agentturnoutcome-err out)))
+            (let* ((im (llm/turncoststats-in-tokens cs))
+                   (ch (llm/turncoststats-cache-read cs))
+                   (ot (llm/turncoststats-out-tokens cs))
+                   (cm (llm/turncoststats-cost-micro-usd cs))
+                   (bps (lcost/cache-hit-rate-bps im ch 0))
+                   (agg (make-benchagg (llm/agentturnoutcome-turns out) im ch ot us cm)))
+              (print (cat "  ok=true http_400_errors=0 turns=" (str (llm/agentturnoutcome-turns out))
+                          " in_miss=" (str im) " cache_hit=" (str ch) " out=" (str ot)
+                          " cache_hit_rate=" (lcost/format-bps-pct bps)
+                          " cost=" (lcost/format-micro-usd cm)
+                          " elapsed_us=" (str us)))
+              (res/Ok agg)))))))
+
+  ;; Run Scenario 3: stable prefix vs volatile per-turn nonce prefix A/B comparison.
+  (def- run-scenario-3 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 3] Stable Prefix vs Volatile Nonce Prefix A/B (4 turns each):")
+    (let ((p-st (start-kv-sim 4 nil 0))
+          (p-vl (start-kv-sim 4 nil 0)))
+      (if (or (fx<= p-st 0) (fx<= p-vl 0))
+        (res/Err "failed to start loopback simulator for scenario 3")
+        (match (run-sim-turns (cat "http://127.0.0.1:" (str p-st)) "deepseek-chat" sys-p nil specs nil 1 4
+                 (bench-agg-empty) "")
+          ((res/Err e) (res/Err e))
+          ((res/Ok a-st)
+           (match (run-sim-turns (cat "http://127.0.0.1:" (str p-vl)) "deepseek-chat" sys-p t specs nil 1 4
+                    (bench-agg-empty) "")
+             ((res/Err e) (res/Err e))
+             ((res/Ok a-vl)
+              (let* ((bps-st (lcost/cache-hit-rate-bps (benchagg-in-miss a-st) (benchagg-cache-hit a-st) 0))
+                     (bps-vl (lcost/cache-hit-rate-bps (benchagg-in-miss a-vl) (benchagg-cache-hit a-vl) 0))
+                     (c-st (benchagg-cost-micro a-st))
+                     (c-vl (benchagg-cost-micro a-vl))
+                     (mult-x100 (if (fx<= c-st 0) 0 (fx/ (fx* c-vl 100) c-st)))
+                     (tot-agg (bench-agg-merge a-st a-vl)))
+                (print (cat "  stable:   cache_hit_rate=" (lcost/format-bps-pct bps-st)
+                            " cost=" (lcost/format-micro-usd c-st)))
+                (print (cat "  volatile: cache_hit_rate=" (lcost/format-bps-pct bps-vl)
+                            " cost=" (lcost/format-micro-usd c-vl)))
+                (print (cat "  delta:    hit_rate_drop=" (lcost/format-bps-pct (fx- bps-st bps-vl))
+                            " volatile_cost_mult=" (str (fx/ mult-x100 100)) "."
+                            (let ((r (fxmod mult-x100 100))) (if (fx< r 10) (cat "0" (str r)) (str r))) "x"))
+                (res/Ok tot-agg)))))))))
+
+  ;; Run Scenario 4: post-compaction cache miss and 2-turn re-warm recovery.
+  (def- run-scenario-4 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 4] Post-Compaction Cache Recovery (42-msg prime -> compact -> 3 turns):")
+    (let ((port (start-kv-sim 4 nil 0)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 4")
+        (let* ((base (cat "http://127.0.0.1:" (str port)))
+               (h42 (build-hist-42 1 42 nil))
+               (cfg (llm/make-llmconfig "deepseek" "deepseek-chat" "sk-bench-sim" base 256 5000 sys-p 4))
+               (t0 (sys-time-ns))
+               (prime (llm/stream-llm-completion-ex cfg h42 specs
+                        (lambda ((_d llm/StreamDelta)) t) (lambda () nil) (llm/default-llm-ext-opts)))
+               (p-us (fx/ (fx- (sys-time-ns) t0) 1000)))
+          (match prime
+            ((res/Err e) (res/Err (llm/llm-error-msg e)))
+            ((res/Ok pacc)
+             (let* ((p-agg (bench-agg-add (bench-agg-empty) (llm/sseacc-in-tokens pacc)
+                             (llm/sseacc-cache-read pacc) (llm/sseacc-out-tokens pacc) p-us
+                             (llm/estimate-turn-cost-micro-usd "deepseek" "deepseek-chat"
+                               (llm/sseacc-in-tokens pacc) (llm/sseacc-out-tokens pacc)
+                               (llm/sseacc-cache-read pacc) 0)))
+                    (comp-h (llm/compact-history h42)))
+               (print (cat "  S4 prime (42 msgs): in_miss=" (str (llm/sseacc-in-tokens pacc))
+                           " cache_hit=" (str (llm/sseacc-cache-read pacc))
+                           " compacted_msgs=" (str (len comp-h))))
+               (run-sim-turns base "deepseek-chat" sys-p nil specs comp-h 1 3 p-agg "S4-post"))))))))
+
+  ;; Run Scenario 5: long-horizon 25-round tool loop verifying zero cache busts across 26 turns.
+  (def- run-scenario-5 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 5] Long-Horizon 25-Round Zero-Bust Tool Loop (26 turns, 51+ msgs):")
+    (let* ((sim (start-kv-sim-ex 30 (make-simcfg t 25 nil t)))
+           (port (car sim))
+           (sp (cdr sim)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 5")
+        (let* ((cfg (llm/make-llmconfig "deepseek" "deepseek-chat" "sk-bench-sim"
+                      (cat "http://127.0.0.1:" (str port)) 256 5000 sys-p 30))
+               (t0 (sys-time-ns))
+               (mpr (llm/run-agent-loop-ex cfg nil "Run 25 read rounds sequentially and summarize." specs
+                      (lambda ((_d llm/StreamDelta)) t)
+                      (lambda ((tc tools/ToolCall))
+                        (tools/make-toolresult (tools/toolcall-id tc) t
+                          (build-sim-file-payload (tools/toolcall-id tc)) nil))
+                      (lambda () nil)
+                      (lambda () nil)
+                      (lambda ((_p str) (_m str) (_w str)) nil)
+                      (llm/default-llm-ext-opts)))
+               (us (fx/ (fx- (sys-time-ns) t0) 1000))
+               (out (car mpr))
+               (cs (cdr mpr))
+               (st (sim-fetch-stats sp))
+               (bad400 (car st))
+               (busts (cdr st))
+               (turns (llm/agentturnoutcome-turns out)))
+          (cond
+            ((not (llm/agentturnoutcome-ok out))
+             (res/Err (cat "scenario 5 failed: " (llm/agentturnoutcome-err out))))
+            ((or (fx> bad400 0) (fx> busts 0) (not (fx= turns 26)))
+             (res/Err (cat "scenario 5 invariant failed: turns=" (str turns)
+                           " busts=" (str busts) " http_400=" (str bad400))))
+            (t
+             (let* ((im (llm/turncoststats-in-tokens cs))
+                    (ch (llm/turncoststats-cache-read cs))
+                    (ot (llm/turncoststats-out-tokens cs))
+                    (cm (llm/turncoststats-cost-micro-usd cs))
+                    (bps (lcost/cache-hit-rate-bps im ch 0))
+                    (agg (make-benchagg turns im ch ot us cm)))
+               (print (cat "  ok=true turns=" (str turns) " busts=" (str busts)
+                           " http_400_errors=" (str bad400)
+                           " in_miss=" (str im) " cache_hit=" (str ch) " out=" (str ot)
+                           " cache_hit_rate=" (lcost/format-bps-pct bps)
+                           " cost=" (lcost/format-micro-usd cm)
+                           " elapsed_us=" (str us)))
+               (res/Ok agg))))))))
+
+  ;; Run Scenario 6: Anthropic Messages dialect thinking+signature replay across 3 tool rounds.
+  (def- run-scenario-6 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 6] Anthropic Messages Thinking+Signature Replay (3 tool rounds, strict guard):")
+    (let* ((sim (start-kv-sim-ex 6 (make-simcfg t 3 t t)))
+           (port (car sim))
+           (sp (cdr sim)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 6")
+        (let* ((cfg (llm/make-llmconfig "deepseek" "deepseek-chat" "sk-bench-sim"
+                      (cat "http://127.0.0.1:" (str port)) 256 5000 sys-p 6))
+               (eopts (llm/make-llmextopts t "anthropic" "" 0 0))
+               (t0 (sys-time-ns))
+               (mpr (llm/run-agent-loop-ex cfg nil "Run 3 read rounds via Anthropic dialect." specs
+                      (lambda ((_d llm/StreamDelta)) t)
+                      (lambda ((tc tools/ToolCall))
+                        (tools/make-toolresult (tools/toolcall-id tc) t "anthropic file line ok" nil))
+                      (lambda () nil)
+                      (lambda () nil)
+                      (lambda ((_p str) (_m str) (_w str)) nil)
+                      eopts))
+               (us (fx/ (fx- (sys-time-ns) t0) 1000))
+               (out (car mpr))
+               (cs (cdr mpr))
+               (st (sim-fetch-stats sp))
+               (bad400 (car st))
+               (busts (cdr st))
+               (turns (llm/agentturnoutcome-turns out)))
+          (cond
+            ((not (llm/agentturnoutcome-ok out))
+             (res/Err (cat "scenario 6 failed: " (llm/agentturnoutcome-err out))))
+            ((or (fx> bad400 0) (fx> busts 0) (not (fx= turns 4)))
+             (res/Err (cat "scenario 6 invariant failed: turns=" (str turns)
+                           " busts=" (str busts) " http_400=" (str bad400))))
+            (t
+             (let* ((im (llm/turncoststats-in-tokens cs))
+                    (ch (llm/turncoststats-cache-read cs))
+                    (ot (llm/turncoststats-out-tokens cs))
+                    (cm (llm/turncoststats-cost-micro-usd cs))
+                    (bps (lcost/cache-hit-rate-bps im ch 0))
+                    (agg (make-benchagg turns im ch ot us cm)))
+               (print (cat "  ok=true dialect=anthropic thinking_sig_replay=3/3 http_400_errors="
+                           (str bad400) " busts=" (str busts) " turns=" (str turns)
+                           " in_miss=" (str im) " cache_hit=" (str ch)
+                           " cache_hit_rate=" (lcost/format-bps-pct bps)
+                           " cost=" (lcost/format-micro-usd cm)
+                           " elapsed_us=" (str us)))
+               (res/Ok agg))))))))
+
+  ;; Run one single-turn probe against a loopback simulator and return #(agg hit-bps).
+  (def- run-single-probe ((base str) (sys-p str) (user-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result (pair BenchAgg i64) str) (!io !fs-ro !actors !try)
+    (let* ((cfg (llm/make-llmconfig "deepseek" "deepseek-chat" "sk-bench-sim" base 256 5000 sys-p 2))
+           (hist (list (llm/make-chatmsg "user" user-p "" "" nil)))
+           (t0 (sys-time-ns))
+           (sr (llm/stream-llm-completion-ex cfg hist specs
+                 (lambda ((_d llm/StreamDelta)) t) (lambda () nil) (llm/default-llm-ext-opts)))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (match sr
+        ((res/Err e) (res/Err (llm/llm-error-msg e)))
+        ((res/Ok acc)
+         (let* ((im (llm/sseacc-in-tokens acc))
+                (ch (llm/sseacc-cache-read acc))
+                (ot (llm/sseacc-out-tokens acc))
+                (bps (lcost/cache-hit-rate-bps im ch 0))
+                (cm (llm/estimate-turn-cost-micro-usd "deepseek" "deepseek-chat" im ot ch 0)))
+           (res/Ok (cons (make-benchagg 1 im ch ot us cm) bps)))))))
+
+  ;; Run Scenario 7: shared-prefix subagent Turn-1 cache reuse vs divergent system prompt.
+  (def- run-scenario-7 ((sys-p str) (specs (list tools/ToolSpec)))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (print "[Scenario 7] Shared-Prefix Subagent Turn-1 Cache Reuse (parent -> shared vs divergent):")
+    (let ((port (start-kv-sim 3 nil 0)))
+      (if (fx<= port 0)
+        (res/Err "failed to start loopback simulator for scenario 7")
+        (let ((base (cat "http://127.0.0.1:" (str port))))
+          (match (run-single-probe base sys-p "Parent session: analyze architecture." specs)
+            ((res/Err e) (res/Err e))
+            ((res/Ok r-par)
+             (match (run-single-probe base sys-p
+                      "[Branch sub-1] Inspect module layout and summarize." specs)
+               ((res/Err e) (res/Err e))
+               ((res/Ok r-sh)
+                (match (run-single-probe base (cat "[Branch sub-2] " sys-p)
+                         "Inspect module layout and summarize." specs)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok r-div)
+                   (let* ((a-sh (car r-sh))
+                          (bps-sh (cdr r-sh))
+                          (a-div (car r-div))
+                          (bps-div (cdr r-div))
+                          (tot (bench-agg-merge (bench-agg-merge (car r-par) a-sh) a-div)))
+                     (print (cat "  shared_subagent:    t1_hit_rate=" (lcost/format-bps-pct bps-sh)
+                                 " cache_hit=" (str (benchagg-cache-hit a-sh))
+                                 " in_miss=" (str (benchagg-in-miss a-sh))
+                                 " cost=" (lcost/format-micro-usd (benchagg-cost-micro a-sh))))
+                     (print (cat "  divergent_subagent: t1_hit_rate=" (lcost/format-bps-pct bps-div)
+                                 " cache_hit=" (str (benchagg-cache-hit a-div))
+                                 " in_miss=" (str (benchagg-in-miss a-div))
+                                 " cost=" (lcost/format-micro-usd (benchagg-cost-micro a-div))))
+                     (print (cat "  delta:              t1_hit_gain="
+                                 (lcost/format-bps-pct (fx- bps-sh bps-div))))
+                     (if (fx< bps-sh 9000)
+                       (res/Err (cat "scenario 7 shared subagent t1 hit rate too low: "
+                                     (lcost/format-bps-pct bps-sh)))
+                       (res/Ok tot)))))))))))))
+
+  ;; Run Scenarios 5..7 and merge their aggregates into prior totals.
+  (def- run-extended-scenarios ((sys-p str) (specs (list tools/ToolSpec)) (acc BenchAgg))
+      -> (res/Result BenchAgg str) (!io !fs-ro !actors !try)
+    (match (run-scenario-5 sys-p specs)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a5)
+       (match (run-scenario-6 sys-p specs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok a6)
+          (match (run-scenario-7 sys-p specs)
+            ((res/Err e) (res/Err e))
+            ((res/Ok a7)
+             (res/Ok (bench-agg-merge (bench-agg-merge (bench-agg-merge acc a5) a6) a7)))))))))
+
+  ;; Run all 7 deterministic offline DeepSeek cache-hit benchmark scenarios.
+  (def run-cache-bench-offline () -> i64 (!io !fs-ro !actors !try)
+    (let ((sys-p (build-offline-sys-prompt))
+          (specs (tools/core-tool-specs)))
+      (print "DeepSeek Cache-Hit Benchmark (offline 64-token block-aligned prefix KV simulator):")
+      (match (run-scenario-1 sys-p specs)
+        ((res/Err e) (print-err (cat "cache-bench error: " e)) 1)
+        ((res/Ok a1)
+         (match (run-scenario-2 sys-p specs)
+           ((res/Err e) (print-err (cat "cache-bench error: " e)) 1)
+           ((res/Ok a2)
+            (match (run-scenario-3 sys-p specs)
+              ((res/Err e) (print-err (cat "cache-bench error: " e)) 1)
+              ((res/Ok a3)
+               (match (run-scenario-4 sys-p specs)
+                 ((res/Err e) (print-err (cat "cache-bench error: " e)) 1)
+                 ((res/Ok a4)
+                  (let ((base-agg (bench-agg-merge (bench-agg-merge a1 a2) (bench-agg-merge a3 a4))))
+                    (match (run-extended-scenarios sys-p specs base-agg)
+                      ((res/Err e) (print-err (cat "cache-bench error: " e)) 1)
+                      ((res/Ok tot)
+                       (let* ((tot-turns (benchagg-turns tot))
+                              (tot-us (benchagg-elapsed-us tot))
+                              (us-per-turn (if (fx<= tot-turns 0) 0 (fx/ tot-us tot-turns))))
+                         (print (cat "Aggregate offline benchmark throughput: " (str us-per-turn)
+                                     " us/turn (" (str tot-turns) " turns)"))
+                         0))))))))))))))
+
+  ;; Tiny actor recording the first-delta timestamp (ns) for accurate live TTFT measurement.
+  (def- ttft-loop ((first-ns i64)) -> bool !actors
+    (recv-match
+      ((vec 'mark ts) (ttft-loop (if (fx= first-ns 0) ts first-ns)))
+      ((vec 'get r) (send r (vec 'ttft first-ns)) t)))
+
+  ;; Execute one live HTTPS/TLS 1.3 benchmark turn measuring TTFT, latency, hit rate, and savings.
+  (def- run-live-turn ((cfg llm/LlmConfig) (hist (list llm/ChatMsg)) (prompt str) (label str))
+      -> (res/Result (pair (list llm/ChatMsg) (vec i64)) str)
+      (!io !fs-ro !actors !try)
+    (let* ((hist1 (append hist (list (llm/make-chatmsg "user" prompt "" "" nil))))
+           (tp (spawn (lambda () -> bool (ttft-loop 0)) nil))
+           (t0 (sys-time-ns))
+           (sr (llm/stream-llm-completion-ex cfg hist1 nil
+                 (lambda ((d llm/StreamDelta))
+                   (match d
+                     ((llm/DeltaText tx) (if (fx> (len tx) 0) (send tp (vec 'mark (sys-time-ns))) nil) t)
+                     ((llm/DeltaThinking tk) (if (fx> (len tk) 0) (send tp (vec 'mark (sys-time-ns))) nil) t)
+                     (_ t)))
+                 (lambda () nil)
+                 (llm/default-llm-ext-opts)))
+           (t1 (sys-time-ns))
+           (_get (send tp (vec 'get (self))))
+           (first-ns (recv-match ((vec 'ttft v) v)))
+           (lat-ms (fx/ (fx- t1 t0) 1000000))
+           (ttft-ms (if (fx> first-ns t0) (fx/ (fx- first-ns t0) 1000000) lat-ms)))
+      (match sr
+        ((res/Err e) (res/Err (llm/llm-error-msg e)))
+        ((res/Ok acc)
+         (let* ((prov (llm/llmconfig-provider cfg))
+                (mod (llm/llmconfig-model cfg))
+                (im (llm/sseacc-in-tokens acc))
+                (ch (llm/sseacc-cache-read acc))
+                (ot (llm/sseacc-out-tokens acc))
+                (bps (lcost/cache-hit-rate-bps im ch 0))
+                (cm (llm/estimate-turn-cost-micro-usd prov mod im ot ch 0))
+                (sav (lcost/estimate-cache-savings-micro prov mod 0 0 ch))
+                (a-msg (llm/make-chatmsg "assistant" (llm/sseacc-text acc) "" "" nil)))
+           (print (cat "  " label ": ttft_ms=" (str ttft-ms) " lat_ms=" (str lat-ms)
+                       " in_miss=" (str im) " cache_hit=" (str ch) " out=" (str ot)
+                       " hit_rate=" (lcost/format-bps-pct bps)
+                       " cost=" (lcost/format-micro-usd cm)
+                       " saved=" (lcost/format-micro-usd sav)))
+           (res/Ok (cons (append hist1 (list a-msg)) (vec im ch ot cm sav))))))))
+
+  ;; Run the 4-turn live HTTPS/TLS 1.3 cache-hit benchmark against the configured provider API.
+  (def- run-cache-bench-live ((prov str) (mod str) (api-base str) (key-env str))
+      -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((eff-p (if (fx> (len prov) 0) prov "deepseek"))
+           (eff-m (if (fx> (len mod) 0) mod "deepseek-chat"))
+           (key (llm/resolve-provider-api-key eff-p key-env)))
+      (cond
+        ((and (fx> (len api-base) 0) (not (llm/valid-api-base-url-p api-base)))
+         (print-err "cache-bench: invalid --api-base URL") 2)
+        ((fx= (len key) 0)
+         (print-err (cat "cache-bench: --live-llm requires API key for provider '" eff-p
+                         "' (set " (lcost/resolve-provider-env-key eff-p) " or --api-key-env)")) 2)
+        (t
+         (let* ((sys-p (build-live-sys-prompt))
+                (nonce (sh/rand-hex 8))
+                (cfg (llm/make-llmconfig eff-p eff-m key api-base 64 30000 sys-p 1))
+                (cfg-bust (llm/make-llmconfig eff-p eff-m key api-base 64 30000
+                            (cat "[nonce:" nonce "] " sys-p) 1)))
+           (print (cat "DeepSeek Cache-Hit Benchmark (live HTTPS " eff-p "/" eff-m "):"))
+           (match (run-live-turn cfg nil "Turn 1: Confirm you read the system instructions." "T1-cold")
+             ((res/Err e) (print-err (cat "cache-bench T1 error: " e)) 1)
+             ((res/Ok r1)
+              (match (run-live-turn cfg (car r1) "Turn 2: State one benefit of prefix caching." "T2-warm")
+                ((res/Err e) (print-err (cat "cache-bench T2 error: " e)) 1)
+                ((res/Ok r2)
+                 (match (run-live-turn cfg (car r2) "Turn 3: Reply with 'cache-ok'." "T3-warm")
+                   ((res/Err e) (print-err (cat "cache-bench T3 error: " e)) 1)
+                   ((res/Ok r3)
+                    (match (run-live-turn cfg-bust nil "Turn 4: Control turn with unique prefix." "T4-bust")
+                      ((res/Err e) (print-err (cat "cache-bench T4 error: " e)) 1)
+                      ((res/Ok r4)
+                       (let* ((v2 (cdr r2)) (v3 (cdr r3))
+                              (w-im (fx+ (at v2 0) (at v3 0)))
+                              (w-ch (fx+ (at v2 1) (at v3 1)))
+                              (w-sav (fx+ (at v2 4) (at v3 4)))
+                              (w-bps (lcost/cache-hit-rate-bps w-im w-ch 0)))
+                         (print (cat "  warm_summary (T2+T3): cache_hit_rate=" (lcost/format-bps-pct w-bps)
+                                     " total_in_miss=" (str w-im)
+                                     " total_cache_hit=" (str w-ch)
+                                     " saved=" (lcost/format-micro-usd w-sav)))
+                         0))))))))))))))
+
+  ;; Entry point: dispatch offline KV-cache simulator benchmark or live HTTPS/TLS benchmark.
+  (def run-cache-bench ((provider str) (model str) (api-base str) (api-key-env str) (live-llm bool))
+      -> i64 (!io !fs-ro !exec !actors !try)
+    (if live-llm
+      (run-cache-bench-live provider model api-base api-key-env)
+      (run-cache-bench-offline))))

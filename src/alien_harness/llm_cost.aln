@@ -4,8 +4,15 @@
 
 (module alien_harness.llm_cost
   (export
-    model-cost-rates cache-read-factor20 clamp-i64 compute-cost-breakdown-micro
-    compute-cost-breakdown-micro-ex parse-embedding-json
+    model-cost-rates cache-read-factor20 model-cache-rates-micro clamp-i64
+    compute-cost-breakdown-micro compute-cost-breakdown-micro-ex
+    compute-cost-breakdown-exact cache-hit-rate-bps format-bps-pct
+    estimate-cache-savings-micro format-micro-usd
+    parse-embedding-json trim-ows str-lt-p
+    model-context-window compaction-token-threshold
+    estimate-msg-chars estimate-tokens-from-chars
+    anthropic-thinking-block-json deepseek-anthropic-thinking-fields
+    openai-reasoning-model-p strip-cr tool-batch-stop-ok-p
     has-ctl-byte-loop url-token-safe-p valid-header-name-loop url-encode-segment
     parse-uint-loop parse-hex-loop parse-url resolve-provider-env-key)
 
@@ -16,7 +23,7 @@
   (def- ows-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
 
   ;; Trim leading and trailing ASCII OWS spaces/tabs.
-  (def- trim-ows ((s str)) -> str
+  (def trim-ows ((s str)) -> str
     (let* ((n (len s))
            (lo (trim-lo s 0 n))
            (hi (trim-hi s lo n)))
@@ -60,15 +67,202 @@
         ((or (str-contains-p m "o3-mini") (str-contains-p m "o4-mini")) (cons 110 440))
         ((str-contains-p m "o3") (cons 200 800))
         ((str-contains-p m "o1") (cons 1500 6000))
+        ((or (str-contains-p m "deepseek-v4-pro") (str-contains-p m "v4-pro")) (cons 132 396))
+        ((or (str-contains-p m "deepseek-flash") (str-contains-p m "deepseek-v4-flash")) (cons 30 120))
+        ((or (str-contains-p m "deepseek") (equal p "deepseek")) (cons 28 42))
         ((str-contains-p m "flash-lite") (cons 10 40))
         ((str-contains-p m "flash") (cons 30 250))
         ((and (or (str-contains-p m "gemini") (equal p "google") (equal p "gemini"))
               (str-contains-p m "pro")) (cons 125 1000))
-        ((or (str-contains-p m "deepseek") (equal p "deepseek")) (cons 27 110))
         ((equal p "anthropic") (cons 300 1500))
         ((or (equal p "google") (equal p "gemini")) (cons 125 1000))
         ((or (equal p "openai") (equal p "openai-responses") (equal p "responses")) (cons 200 800))
         (t (cons 0 0)))))
+
+  ;; Compare two strings byte-by-byte starting at index i.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when string a sorts strictly before string b in ascending ASCII byte order.
+  (def str-lt-p ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Return provider/model context window size in tokens.
+  (def model-context-window ((provider str) (model str)) -> i64
+    (let ((p (string-downcase (trim-ows provider)))
+          (m (string-downcase (trim-ows model))))
+      (cond
+        ((or (str-contains-p m "deepseek") (equal p "deepseek")) 1000000)
+        ((or (str-contains-p m "gemini") (equal p "google") (equal p "gemini")) 1000000)
+        ((str-contains-p m "gpt-4.1") 1000000)
+        ((str-contains-p m "gpt-5") 400000)
+        ((or (str-contains-p m "claude") (str-contains-p m "opus")
+             (str-contains-p m "sonnet") (str-contains-p m "haiku")
+             (equal p "anthropic")) 200000)
+        ((or (and (fx>= (len m) 2) (string-eq-at m 0 "o1"))
+             (and (fx>= (len m) 2) (string-eq-at m 0 "o3"))
+             (and (fx>= (len m) 2) (string-eq-at m 0 "o4"))
+             (str-contains-p m "/o1") (str-contains-p m "/o3") (str-contains-p m "/o4")) 200000)
+        (t 128000))))
+
+  ;; Return token compaction threshold = floor(min(W * 85 / 100, W - 32768)) with floor >= 16384.
+  (def compaction-token-threshold ((provider str) (model str)) -> i64
+    (let* ((w (model-context-window provider model))
+           (p85 (fx/ (fx* w 85) 100))
+           (m32 (fx- w 32768))
+           (raw (if (fx< p85 m32) p85 m32)))
+      (if (fx< raw 16384) 16384 raw)))
+
+  ;; Estimate total character weight of one conversation message (content, reasoning, tool calls, items).
+  (def estimate-msg-chars ((content str) (reasoning str) (tc-chars i64) (ritems-chars i64)) -> i64
+    (fx+ (fx+ (len content) (len reasoning))
+         (fx+ (if (fx> tc-chars 0) tc-chars 0) (if (fx> ritems-chars 0) ritems-chars 0))))
+
+  ;; Convert total message characters and message count into estimated tokens (chars/4 + overhead).
+  (def estimate-tokens-from-chars ((total-chars i64) (msg-count i64)) -> i64
+    (let ((cc (clamp-i64 total-chars 1000000000))
+          (mc (clamp-i64 msg-count 1000000)))
+      (fx+ (fx/ (fx+ cc 3) 4) (fx* mc 4))))
+
+  ;; Serialize an Anthropic Messages assistant thinking content block with optional signature.
+  (def anthropic-thinking-block-json ((thinking str) (sig str)) -> str
+    (if (fx> (len sig) 0)
+      (cat "{\"type\":\"thinking\",\"thinking\":" (js/json-quote-str thinking)
+           ",\"signature\":" (js/json-quote-str sig) "}")
+      (cat "{\"type\":\"thinking\",\"thinking\":" (js/json-quote-str thinking) "}")))
+
+  ;; Emit DeepSeek Anthropic Messages thinking and output_config fields matching standard dialects.
+  (def deepseek-anthropic-thinking-fields ((provider str) (_model str) (reasoning-effort str)) -> str
+    (let ((p (string-downcase (trim-ows provider)))
+          (re (string-downcase (trim-ows reasoning-effort))))
+      (cond
+        ((not (equal p "deepseek")) "")
+        ((or (equal re "off") (equal re "disabled"))
+         ",\"thinking\":{\"type\":\"disabled\"}")
+        ((or (equal re "low") (equal re "high") (equal re "max"))
+         (cat ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":"
+              (js/json-quote-str re) "}"))
+        (t ",\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"high\"}"))))
+
+  ;; True when an OpenAI model supports the Responses API reasoning.effort parameter.
+  (def openai-reasoning-model-p ((model str)) -> bool
+    (let ((m (string-downcase (trim-ows model))))
+      (or (and (fx>= (len m) 2) (string-eq-at m 0 "o1"))
+          (and (fx>= (len m) 2) (string-eq-at m 0 "o3"))
+          (and (fx>= (len m) 2) (string-eq-at m 0 "o4"))
+          (and (fx>= (len m) 5) (string-eq-at m 0 "gpt-5"))
+          (fx>= (string-find m "codex" 0) 0))))
+
+  ;; Strip trailing '\r' from an SSE line.
+  (def strip-cr ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13)) (sub s 0 (fx- n 1)) s)))
+
+  ;; True when stop-reason permits executing a completed tool-call batch for dialect.
+  (def tool-batch-stop-ok-p ((dialect str) (fr str)) -> bool
+    (let ((s (string-downcase (trim-ows fr))))
+      (cond
+        ((equal dialect "anthropic") (equal s "tool_use"))
+        ((equal dialect "google") (or (equal s "stop") (equal s "tool_calls")))
+        ((equal dialect "openai-responses") (or (equal s "tool_use") (equal s "completed")))
+        (t (or (equal s "tool_calls") (equal s "function_call"))))))
+
+  ;; Compute exact (quotient . remainder) of (a * b) / 1000000 without intermediate fixnum overflow.
+  (def- mul-div-1m ((a0 i64) (b0 i64)) -> (pair i64 i64)
+    (let* ((d 1000000)
+           (a (clamp-i64 a0 1000000000))
+           (b (clamp-i64 b0 10000000000))
+           (qa (fx/ a d)) (ra (fxmod a d)) (qb (fx/ b d)) (rb (fxmod b d))
+           (prod-r (fx* ra rb))
+           (q-hi (fx+ (fx* (fx* qa qb) d) (fx+ (fx* qa rb) (fx* ra qb)))))
+      (cons (fx+ q-hi (fx/ prod-r d)) (fxmod prod-r d))))
+
+  ;; Return exact #(in-micro out-micro cr-micro cw-micro) per-MTok rates honoring overrides and DeepSeek tiers.
+  (def model-cache-rates-micro ((provider str) (model str) (in-override i64) (out-override i64))
+      -> (tuple i64 i64 i64 i64)
+    (let* ((p (string-downcase (trim-ows provider)))
+           (m (string-downcase (trim-ows model)))
+           (rates (model-cost-rates p m))
+           (in-m (clamp-i64 (if (fx> in-override 0) in-override (fx* (car rates) 10000)) 10000000000))
+           (out-m (clamp-i64 (if (fx> out-override 0) out-override (fx* (cdr rates) 10000)) 10000000000))
+           (is-ds (or (equal p "deepseek") (str-contains-p m "deepseek"))))
+      (cond
+        ((and is-ds (or (str-contains-p m "deepseek-v4-pro") (str-contains-p m "v4-pro")))
+         (vec in-m out-m (if (fx> in-override 0) (fx/ (fx* in-m 33) 1000) 44000) 0))
+        ((and is-ds (or (str-contains-p m "deepseek-flash") (str-contains-p m "deepseek-v4-flash")))
+         (vec in-m out-m (fx/ (fx* in-m 2) 100) 0))
+        (is-ds
+         (vec in-m out-m (fx/ (fx* in-m 10) 100) 0))
+        (t
+         (let ((cf (cache-read-factor20 p m)))
+           (vec in-m out-m (fx/ (fx* in-m cf) 20) (fx/ (fx* in-m 25) 20)))))))
+
+  ;; Compute exact micro-USD breakdown #(in out cache-read cache-write total) from explicit per-MTok rates.
+  (def compute-cost-breakdown-exact ((in-micro i64) (out-micro i64) (cr-micro i64) (cw-micro i64)
+                                     (in-tok i64) (out-tok i64)
+                                     (cache-read i64) (cache-write i64))
+      -> (tuple i64 i64 i64 i64 i64)
+    (let* ((p-in (mul-div-1m in-tok in-micro))
+           (p-out (mul-div-1m out-tok out-micro))
+           (p-cr (mul-div-1m cache-read cr-micro))
+           (p-cw (mul-div-1m cache-write cw-micro))
+           (r-sum (fx+ (fx+ (cdr p-in) (cdr p-out)) (fx+ (cdr p-cr) (cdr p-cw))))
+           (carry (fx/ r-sum 1000000))
+           (adj (distribute-one-carry (car p-in) (car p-out) (car p-cr) (car p-cw)
+                  (cdr p-in) (cdr p-out) (cdr p-cr) (cdr p-cw) carry))
+           (ci (at adj 0))
+           (co (at adj 1))
+           (ccr (at adj 2))
+           (ccw (at adj 3))
+           (tot (fx+ (fx+ ci co) (fx+ ccr ccw))))
+      (vec ci co ccr ccw tot)))
+
+  ;; Compute prompt cache hit rate in basis points (0..10000 = 0.00%..100.00%).
+  (def cache-hit-rate-bps ((in-tok i64) (cache-read i64) (cache-write i64)) -> i64
+    (let* ((it (clamp-i64 in-tok 1000000000000))
+           (cr (clamp-i64 cache-read 1000000000000))
+           (cw (clamp-i64 cache-write 1000000000000))
+           (tot (fx+ (fx+ it cr) cw)))
+      (if (fx<= tot 0)
+        0
+        (let ((raw (fx/ (fx* cr 10000) tot)))
+          (clamp-i64 raw 10000)))))
+
+  ;; Left-pad decimal string with '0' to width 2 for basis-point formatting.
+  (def- pad2-zeros ((s str)) -> str
+    (if (fx>= (len s) 2) s (pad2-zeros (cat "0" s))))
+
+  ;; Format basis points (0..10000) as exact "W.FF%" string.
+  (def format-bps-pct ((bps i64)) -> str
+    (let* ((v (clamp-i64 bps 10000))
+           (whole (fx/ v 100))
+           (frac (fxmod v 100)))
+      (cat (str whole) "." (pad2-zeros (str frac)) "%")))
+
+  ;; Estimate integer micro-USD saved by prompt cache hits vs uncached input pricing.
+  (def estimate-cache-savings-micro ((provider str) (model str) (in-override i64)
+                                     (out-override i64) (cache-read i64)) -> i64
+    (let* ((r (model-cache-rates-micro provider model in-override out-override))
+           (in-m (at r 0))
+           (cr-m (at r 2))
+           (diff (if (fx> in-m cr-m) (fx- in-m cr-m) 0)))
+      (car (mul-div-1m cache-read diff))))
+
+  ;; Left-pad decimal string with '0' to width 6 for exact micro-USD formatting.
+  (def- pad6-zeros ((s str)) -> str
+    (if (fx>= (len s) 6) s (pad6-zeros (cat "0" s))))
+
+  ;; Format integer micro-USD as exact "$D.MMMMMM" ASCII string.
+  (def format-micro-usd ((micro i64)) -> str
+    (let* ((v (if (fx> micro 0) micro 0))
+           (whole (fx/ v 1000000))
+           (frac (fxmod v 1000000)))
+      (cat "$" (str whole) "." (pad6-zeros (str frac)))))
 
   ;; Clamp integer x into [0, hi] to prevent signed 64-bit overflow in exact cost math.
   (def clamp-i64 ((x i64) (hi i64)) -> i64

@@ -1,0 +1,354 @@
+;;; src/alien_harness/loop_guard.aln -- Pure doom-loop circuit breaker, tool-output
+;;; micro-compaction, smart inline truncation, and mode-aware tool schema budget filter.
+;;; Verifies cleanly with --strict-types --caps none.
+
+(module alien_harness.loop_guard
+  (export
+    CallObs make-callobs callobs-tool callobs-args-hash callobs-ok callobs-err-sig
+    LoopGuardState make-loopguardstate loopguardstate-history
+    loopguardstate-max-repeat loopguardstate-max-consec-fail loopguardstate-window
+    make-loop-guard record-and-check-loop
+    MsgEntry make-msgentry msgentry-role msgentry-content
+    micro-compact-outputs
+    smart-truncate-output
+    filter-tool-names-by-mode)
+
+  ;; Recorded observation for a single tool invocation.
+  (struct CallObs
+    (tool str)
+    (args-hash str)
+    (ok bool)
+    (err-sig str))
+
+  ;; Bounded sliding-window state for loop and oscillation detection (history is newest-first).
+  (struct LoopGuardState
+    (history (list CallObs))
+    (max-repeat i64)
+    (max-consec-fail i64)
+    (window i64))
+
+  ;; Lightweight chat message pair used by prompt-cache-safe tool-output micro-compaction.
+  (struct MsgEntry
+    (role str)
+    (content str))
+
+  ;; Create a fresh LoopGuardState with safe defaults when limits are <= 0.
+  (def make-loop-guard ((max-repeat i64) (max-consec-fail i64) (window i64)) -> LoopGuardState
+    (make-loopguardstate
+      nil
+      (if (fx> max-repeat 0) max-repeat 3)
+      (if (fx> max-consec-fail 0) max-consec-fail 3)
+      (if (fx> window 0) window 16)))
+
+  ;; True when two observations invoke the same tool with identical args-hash.
+  (def- same-call-p ((a CallObs) (b CallObs)) -> bool
+    (and (equal (callobs-tool a) (callobs-tool b))
+         (equal (callobs-args-hash a) (callobs-args-hash b))))
+
+  ;; Take at most k leading elements from a CallObs list preserving order.
+  (def- take-obs-loop ((xs (list CallObs)) (k i64) (acc (list CallObs))) -> (list CallObs)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-obs-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Count how many entries in hist match target tool and args-hash.
+  (def- count-repeats-loop ((hist (list CallObs)) (target CallObs) (acc i64)) -> i64
+    (if (null hist)
+      acc
+      (let ((add (if (same-call-p (car hist) target) 1 0)))
+        (count-repeats-loop (cdr hist) target (fx+ acc add)))))
+
+  ;; Count consecutive failing observations from the newest entry backward.
+  (def- count-consec-fail-loop ((hist (list CallObs)) (acc i64)) -> i64
+    (cond
+      ((null hist) acc)
+      ((callobs-ok (car hist)) acc)
+      (t (count-consec-fail-loop (cdr hist) (fx+ acc 1)))))
+
+  ;; True when newest four observations form an A-B-A-B oscillation with distinct A and B.
+  (def- oscillating-abab-p ((hist (list CallObs))) -> bool
+    (if (or (null hist) (null (cdr hist)) (null (cdr (cdr hist))) (null (cdr (cdr (cdr hist)))))
+      nil
+      (let ((h0 (car hist))
+            (h1 (car (cdr hist)))
+            (h2 (car (cdr (cdr hist))))
+            (h3 (car (cdr (cdr (cdr hist))))))
+        (and (same-call-p h0 h2)
+             (same-call-p h1 h3)
+             (not (same-call-p h0 h1))))))
+
+  ;; Record one observation into the bounded window and return (next-state . LoopVerdict).
+  ;; Verdicts: 'continue, 'warn-repeat, 'break-repeat, 'break-fail, 'break-oscillate.
+  (def record-and-check-loop ((st LoopGuardState) (obs CallObs)) -> (pair LoopGuardState sym)
+    (let* ((mr (if (fx> (loopguardstate-max-repeat st) 0) (loopguardstate-max-repeat st) 3))
+           (mf (if (fx> (loopguardstate-max-consec-fail st) 0) (loopguardstate-max-consec-fail st) 3))
+           (win (if (fx> (loopguardstate-window st) 0) (loopguardstate-window st) 16))
+           (next-hist (take-obs-loop (cons obs (loopguardstate-history st)) win nil))
+           (next-st (make-loopguardstate next-hist mr mf win))
+           (reps (count-repeats-loop next-hist obs 0))
+           (fails (count-consec-fail-loop next-hist 0))
+           (verdict (cond
+                      ((fx>= reps mr) 'break-repeat)
+                      ((fx>= fails mf) 'break-fail)
+                      ((oscillating-abab-p next-hist) 'break-oscillate)
+                      ((and (fx>= reps 2) (fx< reps mr)) 'warn-repeat)
+                      (t 'continue))))
+      (cons next-st verdict)))
+
+  ;; True when role denotes a tool output message.
+  (def- tool-role-p ((role str)) -> bool
+    (let ((r (string-downcase role)))
+      (or (equal r "tool") (equal r "tool_result"))))
+
+  ;; True when all bytes in s[i..end) are ASCII decimal digits.
+  (def- all-digits-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (all-digits-p s (fx+ i 1) end)
+          nil))))
+
+  ;; True when content is already a deterministic [pruned:<bytes>B] placeholder.
+  (def- already-pruned-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 11)
+           (string-eq-at s 0 "[pruned:")
+           (fx= (byte s (fx- n 2)) 66)
+           (fx= (byte s (fx- n 1)) 93)
+           (all-digits-p s 8 (fx- n 2)))))
+
+  ;; Walk entries from oldest to newest pruning bulky stale tool outputs before cutoff.
+  (def- compact-loop ((entries (list MsgEntry)) (idx i64) (cutoff i64) (min-b i64)
+                      (acc (list MsgEntry))) -> (list MsgEntry)
+    (if (null entries)
+      (reverse acc)
+      (let* ((e (car entries))
+             (role (msgentry-role e))
+             (c (msgentry-content e))
+             (nbytes (len c))
+             (next-e (if (and (fx< idx cutoff)
+                              (tool-role-p role)
+                              (fx> nbytes min-b)
+                              (not (already-pruned-p c)))
+                       (make-msgentry role (cat "[pruned:" (str nbytes) "B]"))
+                       e)))
+        (compact-loop (cdr entries) (fx+ idx 1) cutoff min-b (cons next-e acc)))))
+
+  ;; Prune stale bulky tool outputs older than keep-recent entries to [pruned:<bytes>B].
+  ;; Leaves the newest keep-recent entries and all non-tool entries byte-identical.
+  (def micro-compact-outputs ((entries (list MsgEntry)) (keep-recent i64) (min-bytes i64)) -> (list MsgEntry)
+    (let* ((n (len entries))
+           (kr (if (fx> keep-recent 0) keep-recent 0))
+           (cutoff (fx- n kr))
+           (min-b (if (fx> min-bytes 0) min-bytes 0)))
+      (compact-loop entries 0 cutoff min-b nil)))
+
+  ;; True when byte b is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (fx= (fxand b 192) 128))
+
+  ;; Step backward while pos points at a UTF-8 continuation byte so head never splits a codepoint.
+  (def- utf8-safe-end ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (utf8-cont-p (byte s pos)))
+      (utf8-safe-end s (fx- pos 1))
+      pos))
+
+  ;; Step forward while pos points at a UTF-8 continuation byte so tail never starts mid-codepoint.
+  (def- utf8-safe-start ((s str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (utf8-cont-p (byte s pos)))
+      (utf8-safe-start s (fx+ pos 1) n)
+      pos))
+
+  ;; Return true when byte b is printable ASCII safe for an artifact handle.
+  (def- safe-id-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 58)))
+
+  ;; Copy safe artifact-id bytes into strbuf, replacing unsafe bytes with underscore.
+  (def- sanitize-id-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (ch (if (safe-id-byte-p b) b 95)))
+        (sanitize-id-loop s (fx+ i 1) n (strbuf-push-byte! sb ch)))))
+
+  ;; Sanitize artifact identifier, defaulting empty strings to "none".
+  (def- clean-artifact-id ((aid str)) -> str
+    (let ((n (len aid)))
+      (if (fx= n 0)
+        "none"
+        (sanitize-id-loop aid 0 (if (fx> n 128) 128 n) (strbuf-new n)))))
+
+  ;; Format the deterministic truncation marker containing dropped char count and artifact handle.
+  (def- trunc-marker ((dropped i64) (aid str)) -> str
+    (cat "\n...[truncated " (str dropped) " chars; artifact=" aid "]...\n"))
+
+  ;; Return text verbatim if <= max-chars; else head+tail split with UTF-8-safe cut and artifact pointer.
+  (def smart-truncate-output ((text str) (max-chars i64) (artifact-id str)) -> str
+    (let ((n (len text)))
+      (cond
+        ((fx<= max-chars 0) "")
+        ((fx<= n max-chars) text)
+        (t
+         (let* ((aid (clean-artifact-id artifact-id))
+                (worst-marker-len (len (trunc-marker n aid)))
+                (budget (fx- max-chars worst-marker-len)))
+           (if (fx<= budget 0)
+             (trunc-marker n aid)
+             (let* ((head-raw (fx+ (fx/ budget 2) (fxmod budget 2)))
+                    (tail-raw (fx/ budget 2))
+                    (head-end (utf8-safe-end text head-raw))
+                    (tail-start (utf8-safe-start text (fx- n tail-raw) n))
+                    (safe-tail (if (fx< tail-start head-end) head-end tail-start))
+                    (kept (fx+ head-end (fx- n safe-tail)))
+                    (dropped (if (fx> n kept) (fx- n kept) 0)))
+               (cat (sub text 0 head-end)
+                    (trunc-marker dropped aid)
+                    (sub text safe-tail n)))))))))
+
+  ;; Trim leading and trailing ASCII space/tab bytes.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (trim-lo s (fx+ i 1) n)
+      i))
+
+  ;; Scan backward past trailing ASCII space/tab bytes.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (or (fx= (byte s (fx- hi 1)) 32) (fx= (byte s (fx- hi 1)) 9)))
+      (trim-hi s lo (fx- hi 1))
+      hi))
+
+  ;; Trim ASCII spaces and tabs around s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Compare strings byte-by-byte starting at index i.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when a sorts strictly before b in ascending ASCII byte order.
+  (def- str-lt-p ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Split list xs into alternating halves for O(N log N) merge sort.
+  (def- split-str-list ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (cond
+      ((null xs) (cons a b))
+      ((null (cdr xs)) (cons (cons (car xs) a) b))
+      (t (split-str-list (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
+
+  ;; Merge two ascending sorted string lists, removing adjacent duplicates.
+  (def- merge-str-uniq ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((and (null a) (null b)) (reverse acc))
+      ((null a)
+       (let ((x (car b)))
+         (if (and (not (null acc)) (equal (car acc) x))
+           (merge-str-uniq a (cdr b) acc)
+           (merge-str-uniq a (cdr b) (cons x acc)))))
+      ((null b)
+       (let ((x (car a)))
+         (if (and (not (null acc)) (equal (car acc) x))
+           (merge-str-uniq (cdr a) b acc)
+           (merge-str-uniq (cdr a) b (cons x acc)))))
+      ((equal (car a) (car b))
+       (let ((x (car a)))
+         (if (and (not (null acc)) (equal (car acc) x))
+           (merge-str-uniq (cdr a) (cdr b) acc)
+           (merge-str-uniq (cdr a) (cdr b) (cons x acc)))))
+      ((str-lt-p (car a) (car b))
+       (let ((x (car a)))
+         (if (and (not (null acc)) (equal (car acc) x))
+           (merge-str-uniq (cdr a) b acc)
+           (merge-str-uniq (cdr a) b (cons x acc)))))
+      (t
+       (let ((x (car b)))
+         (if (and (not (null acc)) (equal (car acc) x))
+           (merge-str-uniq a (cdr b) acc)
+           (merge-str-uniq a (cdr b) (cons x acc)))))))
+
+  ;; Sort and deduplicate strings in ascending ASCII byte order.
+  (def- sort-uniq-str ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-str-list xs nil nil)))
+        (merge-str-uniq (sort-uniq-str (car halves)) (sort-uniq-str (cdr halves)) nil))))
+
+  ;; True when lowercase tool name is allowed in read-only plan mode.
+  (def- plan-tool-p ((name str)) -> bool
+    (or (equal name "read") (equal name "read_file") (equal name "read_image")
+        (equal name "grep") (equal name "find") (equal name "glob")
+        (equal name "list") (equal name "ls") (equal name "search")
+        (equal name "recall_memory") (equal name "list_subagents")
+        (equal name "web_fetch") (equal name "stat") (equal name "ask")
+        (equal name "plan") (equal name "todo") (equal name "repo_map")
+        (equal name "codegraph") (equal name "tree")))
+
+  ;; True when lowercase tool name is allowed in review mode (plan + inspection/diff/checks).
+  (def- review-tool-p ((name str)) -> bool
+    (or (plan-tool-p name)
+        (equal name "diff") (equal name "git_diff") (equal name "git_status")
+        (equal name "git_log") (equal name "git_blame") (equal name "blame")
+        (equal name "status") (equal name "check") (equal name "lint")
+        (equal name "audit") (equal name "diagnostics")))
+
+  ;; True when mode permits the given tool name (unknown modes fail closed to plan).
+  (def- tool-allowed-for-mode-p ((mode-lc str) (name str)) -> bool
+    (let ((n (len name))
+          (nlc (string-downcase name)))
+      (cond
+        ((fx= n 0) nil)
+        ((equal mode-lc "act") t)
+        ((equal mode-lc "review") (review-tool-p nlc))
+        (t (plan-tool-p nlc)))))
+
+  ;; Lookup schema token cost for tool name in cost-map, or return deterministic fallback.
+  (def- lookup-tool-cost ((name str) (cost-map (list (pair str i64)))) -> i64
+    (cond
+      ((null cost-map) (fx+ 64 (fx/ (fx+ (len name) 3) 4)))
+      ((equal (car (car cost-map)) name)
+       (let ((v (cdr (car cost-map))))
+         (if (fx> v 0) v 0)))
+      (t (lookup-tool-cost name (cdr cost-map)))))
+
+  ;; Filter candidate names by mode allowlist and trim whitespace.
+  (def- filter-mode-loop ((mode-lc str) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      acc
+      (let ((tname (trim-ws (car names))))
+        (if (tool-allowed-for-mode-p mode-lc tname)
+          (filter-mode-loop mode-lc (cdr names) (cons tname acc))
+          (filter-mode-loop mode-lc (cdr names) acc)))))
+
+  ;; Enforce optional token budget over already-sorted tool names preserving sorted order.
+  (def- budget-loop ((names (list str)) (cost-map (list (pair str i64)))
+                     (max-tok i64) (used i64) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (let* ((nm (car names))
+             (c (lookup-tool-cost nm cost-map)))
+        (if (fx<= (fx+ used c) max-tok)
+          (budget-loop (cdr names) cost-map max-tok (fx+ used c) (cons nm acc))
+          (budget-loop (cdr names) cost-map max-tok used acc)))))
+
+  ;; Filter tool names by mode ("plan", "review", "act"; unknown fails closed to "plan"),
+  ;; deduplicate, sort ascending for prefix-cache stability, and apply optional max-tokens cap.
+  (def filter-tool-names-by-mode ((mode str) (tool-names (list str))
+                                  (cost-map (list (pair str i64))) (max-tokens i64)) -> (list str)
+    (let* ((mode-lc (string-downcase (trim-ws mode)))
+           (allowed (filter-mode-loop mode-lc tool-names nil))
+           (sorted (sort-uniq-str allowed)))
+      (if (fx<= max-tokens 0)
+        sorted
+        (budget-loop sorted cost-map max-tokens 0 nil)))))

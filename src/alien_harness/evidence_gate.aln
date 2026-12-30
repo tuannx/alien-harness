@@ -1,0 +1,205 @@
+;;; src/alien_harness/evidence_gate.aln -- Pure SKY Claim-vs-Evidence Gate & Compact Principles Resource
+;;; Verifies cleanly with --strict-types --caps none. Audits draft assertions against observed
+;;; tool evidence, emits MCP principles://core resource JSON, detects version/hash drift, and
+;;; provides a high-density cache-prefix-stable principles header preserving all invariants.
+
+(module alien_harness.evidence_gate
+  (export
+    EvidenceAudit make-evidenceaudit
+    evidenceaudit-verified evidenceaudit-inferred
+    evidenceaudit-ungrounded evidenceaudit-score-bps
+    evidenceaudit-ungrounded-lines
+    audit-claims-against-evidence
+    format-principles-resource-json
+    detect-principles-drift-p
+    compact-principles-block)
+
+  (import alien_harness.principles :as pr)
+
+  ;; Result of auditing draft claims against observed tool evidence text.
+  (struct EvidenceAudit
+    (verified i64)
+    (inferred i64)
+    (ungrounded i64)
+    (score-bps i64)
+    (ungrounded-lines (list str)))
+
+  ;; True when byte b is ASCII space, tab, LF, or CR.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True when byte b is ASCII digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when byte b belongs to a claim token (alnum, '.', '/', '_', '-').
+  (def- tok-byte-p ((b i64)) -> bool
+    (or (digit-p b)
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 46) (fx= b 47) (fx= b 95) (fx= b 45)))
+
+  ;; Scan forward past leading ASCII whitespace.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  ;; Scan backward past trailing ASCII whitespace.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; True when haystack contains needle.
+  (def- has-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Split text into trimmed non-empty lowercase lines.
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nl (string-find s "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (ln (trim-ws (sub s pos end)))
+             (acc2 (if (fx= (len ln) 0) acc (cons ln acc))))
+        (split-lines-loop s (if (fx< nl 0) n (fx+ nl 1)) n acc2))))
+
+  ;; Return non-empty trimmed lowercase lines from s.
+  (def- non-empty-lines ((s str)) -> (list str)
+    (let ((low (string-downcase s)))
+      (split-lines-loop low 0 (len low) nil)))
+
+  ;; True when token contains at least one ASCII digit.
+  (def- has-digit-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((digit-p (byte s i)) t)
+      (t (has-digit-loop s (fx+ i 1) n))))
+
+  ;; True when token represents a verifiable status keyword.
+  (def- status-tok-p ((tok str)) -> bool
+    (or (equal tok "pass") (equal tok "passed") (equal tok "ok")
+        (equal tok "fixed") (equal tok "verified") (equal tok "green")))
+
+  ;; True when token looks like a source/config/doc file path.
+  (def- file-tok-p ((tok str)) -> bool
+    (or (has-p tok ".aln") (has-p tok ".py") (has-p tok ".ts")
+        (has-p tok ".rs") (has-p tok ".go") (has-p tok ".md")
+        (has-p tok ".json")))
+
+  ;; Strip trailing '.' or '-' punctuation from an extracted claim token.
+  (def- strip-tok-tail ((tok str)) -> str
+    (let ((n (len tok)))
+      (if (and (fx> n 0) (or (fx= (byte tok (fx- n 1)) 46) (fx= (byte tok (fx- n 1)) 45)))
+        (strip-tok-tail (sub tok 0 (fx- n 1)))
+        tok)))
+
+  ;; Advance past contiguous token bytes starting at i.
+  (def- scan-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (tok-byte-p (byte s i)))
+      (scan-tok-end s (fx+ i 1) n)
+      i))
+
+  ;; Extract verifiable claim tokens (numeric, status, file) from a lowercase line.
+  (def- claim-toks-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((not (tok-byte-p (byte s i))) (claim-toks-loop s (fx+ i 1) n acc))
+      (t
+       (let* ((j (scan-tok-end s i n))
+              (raw (strip-tok-tail (sub s i j)))
+              (keep (and (fx> (len raw) 0)
+                         (or (has-digit-loop raw 0 (len raw))
+                             (status-tok-p raw)
+                             (file-tok-p raw))))
+              (acc2 (if keep (cons raw acc) acc)))
+         (claim-toks-loop s j n acc2)))))
+
+  ;; True when every token in toks appears in normalized evidence text ev.
+  (def- all-in-ev-p ((toks (list str)) (ev str)) -> bool
+    (cond
+      ((null toks) t)
+      ((not (has-p ev (car toks))) nil)
+      (t (all-in-ev-p (cdr toks) ev))))
+
+  ;; True when a lowercase line carries an explicit inference marker.
+  (def- inferred-line-p ((ln str)) -> bool
+    (or (has-p ln "[inference]") (has-p ln "inferred:") (has-p ln "inference:")))
+
+  ;; Fold claim lines into (verified, inferred, ungrounded, reversed-ungrounded-lines).
+  (def- audit-lines-loop ((lines (list str)) (ev str)
+                          (ver i64) (inf i64) (ung i64) (bad (list str))) -> EvidenceAudit
+    (if (null lines)
+      (let* ((tot (fx+ (fx+ ver inf) ung))
+             (bps (if (fx= tot 0) 10000 (fx/ (fx* (fx+ ver inf) 10000) tot))))
+        (make-evidenceaudit ver inf ung bps (reverse bad)))
+      (let* ((ln (car lines))
+             (toks (claim-toks-loop ln 0 (len ln) nil)))
+        (cond
+          ((null toks) (audit-lines-loop (cdr lines) ev ver inf ung bad))
+          ((inferred-line-p ln)
+           (audit-lines-loop (cdr lines) ev ver (fx+ inf 1) ung bad))
+          ((and (fx> (len ev) 0) (all-in-ev-p toks ev))
+           (audit-lines-loop (cdr lines) ev (fx+ ver 1) inf ung bad))
+          (t (audit-lines-loop (cdr lines) ev ver inf (fx+ ung 1) (cons ln bad)))))))
+
+  ;; Audit draft report/reply lines containing numeric, file, or status claims against tool evidence.
+  ;; Classifies claims as verified, explicitly inferred, or ungrounded; returns score-bps in 0..10000.
+  (def audit-claims-against-evidence ((draft str) (evidence str)) -> EvidenceAudit
+    (audit-lines-loop (non-empty-lines draft) (trim-ws (string-downcase evidence)) 0 0 0 nil))
+
+  ;; Return compact canonical invariants for MCP resource emission.
+  (def- compact-invariant-items () -> (list str)
+    (list
+      "WHY-first"
+      "Evidence-first;label-inference;no-fab"
+      "Reflective+owner-gate:deploy/del/spend/push/CI/secret"
+      "Filter:actor+content+context"
+      "First-principle;I*C/E;options;async"
+      "Report:Done/Next/Blocked"))
+
+  ;; Encode a list of strings as a compact escaped JSON array.
+  (def- json-arr-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 34))
+             ((s3 !strbuf) (strbuf-push-str! s2 (pr/json-escape-str (car xs))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 34)))
+        (json-arr-loop (cdr xs) nil s4))))
+
+  ;; Emit compact MCP Resource descriptor + JSON payload for URI "principles://core".
+  (def format-principles-resource-json () -> str
+    (cat "{\"uri\":\"principles://core\",\"name\":\"core-principles\",\"mimeType\":\"application/json\",\"version\":\""
+         (pr/PRINCIPLES-VERSION)
+         "\",\"hash\":\""
+         (pr/principles-canonical-hash)
+         "\",\"invariants\":"
+         (json-arr-loop (compact-invariant-items) t (strbuf-push-byte! (strbuf-new 200) 91))
+         "}"))
+
+  ;; True when expected and observed (version, hash) drift or any field is empty.
+  (def detect-principles-drift-p ((exp-ver str) (exp-hash str)
+                                  (obs-ver str) (obs-hash str)) -> bool
+    (let ((ev (trim-ws exp-ver))
+          (eh (trim-ws exp-hash))
+          (ov (trim-ws obs-ver))
+          (oh (trim-ws obs-hash)))
+      (or (fx= (len ev) 0) (fx= (len eh) 0)
+          (fx= (len ov) 0) (fx= (len oh) 0)
+          (not (equal ev ov))
+          (not (equal eh oh)))))
+
+  ;; Emit high-density cache-prefix-stable principles header preserving all invariants and FNV-64 hash.
+  (def compact-principles-block () -> str
+    (cat "[CP v" (pr/PRINCIPLES-VERSION) " hash=" (pr/principles-canonical-hash) "]\n"
+         "1.WHY-first\n"
+         "2.Evidence-first;label-inference;no-fab\n"
+         "3.Reflective+owner-gate:deploy/del/spend/push/CI/secret\n"
+         "4.Filter:actor+content+context\n"
+         "5.First-principle;I*C/E;options;async\n"
+         "6.Report:Done/Next/Blocked\n"
+         "[/CP]")))

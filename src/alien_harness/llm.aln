@@ -15,9 +15,10 @@
     chatmsg-tool-name chatmsg-tool-calls chatmsg-entry-id chatmsg-reasoning-items
     chatmsg-images chatmsg-with-images
     chatmsg-with-entry-id chatmsg-with-content chatmsg-with-tool-calls
-    chatmsg-with-reasoning-model strip-reasoning-items
+    chatmsg-with-reasoning-model chatmsg-reasoning-content chatmsg-thinking-sig
+    chatmsg-with-reasoning-content chatmsg-with-thinking-sig strip-reasoning-items
     StreamDelta DeltaText DeltaThinking DeltaToolCall DeltaUsage DeltaCacheUsage DeltaDone
-    SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-reasoning-items sseacc-in-tokens sseacc-out-tokens
+    SseAcc sseacc-text sseacc-thinking sseacc-thinking-sig sseacc-tool-calls sseacc-reasoning-items sseacc-in-tokens sseacc-out-tokens
     sseacc-cache-read sseacc-cache-write sseacc-cache-read-tokens sseacc-cache-write-tokens
     sseacc-stop-reason
     LlmError
@@ -38,12 +39,14 @@
     cost-ledger-new cost-ledger-empty cost-ledger-record cost-ledger-record-turns
     cost-ledger-over-budget-p format-micro-usd
     model-cost-rates estimate-turn-cost-micro-usd estimate-turn-cost-with-opts
-    estimate-turn-cost-breakdown
+    estimate-turn-cost-breakdown cache-hit-rate-bps format-bps-pct estimate-cache-savings-micro
+    model-context-window compaction-token-threshold compact-history-for-budget
     parse-url http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort
     tls-write-all-abort
     build-provider-request build-provider-request-ex build-request-body build-request-body-ex
     stream-llm-completion stream-llm-completion-ex
-    run-agent-loop run-agent-loop-ex run-agent-loop-tagged run-agent-loop-tagged-mm run-agent-turn run-agent-turn-ex
+    run-agent-loop run-agent-loop-ex run-agent-loop-tagged run-agent-loop-tagged-mm
+    run-agent-loop-guarded run-agent-turn run-agent-turn-ex
     provider-dialect effective-dialect resolve-endpoint-url resolve-endpoint-url-ex valid-api-base-url-p
     resolve-provider-env-key resolve-provider-api-key
     compact-history url-encode-segment
@@ -59,6 +62,9 @@
   (import alien_harness.llm_cost :as lcost)
   (import alien_harness.llm_http :as lh)
   (import alien_harness.multimodal :as mm)
+  (import alien_harness.loop_guard :as lg)
+  (import alien_harness.policy_engine :as peng)
+  (import alien_harness.patch_engine :as pheng)
 
   ;; === Data Types ===
 
@@ -79,7 +85,8 @@
   ;; optional OpenAI Responses API reasoning items, and optional validated multimodal ImageBlocks.
   (struct ChatMsgCore
     (role str) (content str) (tool-call-id str) (tool-name str) (tool-calls (list tools/ToolCall))
-    (entry-id str) (reasoning-items (list str)) (reasoning-model str) (images (list mm/ImageBlock)))
+    (entry-id str) (reasoning-items (list str)) (reasoning-model str)
+    (reasoning-content str) (thinking-sig str) (images (list mm/ImageBlock)))
 
   ;; Public ChatMsg type alias preserving 5-arg make-chatmsg compatibility.
   (type ChatMsg ChatMsgCore)
@@ -87,11 +94,11 @@
   ;; Construct a ChatMsg with explicit entry-id and optional Responses reasoning items.
   (def make-chatmsg-ex ((role str) (content str) (tcid str) (tnm str)
                         (tcs (list tools/ToolCall)) (eid str) (ritems (list str))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs eid ritems "" nil))
+    (make-chatmsgcore role content tcid tnm tcs eid ritems "" "" "" nil))
 
   ;; Construct a ChatMsg (5-arg backward-compatible constructor).
   (def make-chatmsg ((role str) (content str) (tcid str) (tnm str) (tcs (list tools/ToolCall))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs "" nil "" nil))
+    (make-chatmsgcore role content tcid tnm tcs "" nil "" "" "" nil))
 
   ;; Read message role ("user", "assistant", or "tool").
   (def chatmsg-role ((m ChatMsg)) -> str (chatmsgcore-role m))
@@ -117,47 +124,73 @@
   ;; Read validated multimodal ImageBlocks attached to this ChatMsg.
   (def chatmsg-images ((m ChatMsg)) -> (list mm/ImageBlock) (chatmsgcore-images m))
 
+  ;; Read DeepSeek reasoning_content string attached to this ChatMsg.
+  (def chatmsg-reasoning-content ((m ChatMsg)) -> str (chatmsgcore-reasoning-content m))
+
+  ;; Read Anthropic thinking signature string attached to this ChatMsg.
+  (def chatmsg-thinking-sig ((m ChatMsg)) -> str (chatmsgcore-thinking-sig m))
+
   ;; Return a copy of ChatMsg m with updated multimodal ImageBlocks.
   (def chatmsg-with-images ((m ChatMsg) (imgs (list mm/ImageBlock))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) imgs))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
+      (chatmsgcore-reasoning-content m) (chatmsgcore-thinking-sig m) imgs))
 
   ;; Return a copy of ChatMsg m with updated journal entry ID.
   (def chatmsg-with-entry-id ((m ChatMsg) (eid str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) eid
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
+      (chatmsgcore-reasoning-content m) (chatmsgcore-thinking-sig m) (chatmsgcore-images m)))
 
   ;; Return a copy of ChatMsg m with replaced text content (used by Pi context_edit replacements).
   (def chatmsg-with-content ((m ChatMsg) (content str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) content (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m)
       (chatmsgcore-entry-id m) (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
-      (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-content m) (chatmsgcore-thinking-sig m) (chatmsgcore-images m)))
 
   ;; Return a copy of ChatMsg m with updated tool-calls list (used when context_edit omits a toolResult).
   (def chatmsg-with-tool-calls ((m ChatMsg) (tcs (list tools/ToolCall))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) tcs (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
+      (chatmsgcore-reasoning-content m) (chatmsgcore-thinking-sig m) (chatmsgcore-images m)))
 
   ;; Return a copy of ChatMsg m tagged with exact producing "provider/model" reasoning provenance.
   (def chatmsg-with-reasoning-model ((m ChatMsg) (rmodel str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (string-downcase rmodel) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (string-downcase rmodel)
+      (chatmsgcore-reasoning-content m) (chatmsgcore-thinking-sig m) (chatmsgcore-images m)))
 
-  ;; Strip Responses API reasoning output items from every ChatMsg (called on model switch/failover).
+  ;; Return a copy of ChatMsg m with updated DeepSeek reasoning_content string.
+  (def chatmsg-with-reasoning-content ((m ChatMsg) (rc str)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
+      rc (chatmsgcore-thinking-sig m) (chatmsgcore-images m)))
+
+  ;; Return a copy of ChatMsg m with updated Anthropic thinking signature string.
+  (def chatmsg-with-thinking-sig ((m ChatMsg) (sig str)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
+      (chatmsgcore-reasoning-content m) sig (chatmsgcore-images m)))
+
+  ;; Strip Responses API reasoning items, DeepSeek reasoning_content, and thinking signatures on failover.
   (def strip-reasoning-items ((ms (list ChatMsg))) -> (list ChatMsg)
     (if (null ms)
       nil
       (let ((m (car ms)))
-        (cons (if (null (chatmsgcore-reasoning-items m))
+        (cons (if (and (null (chatmsgcore-reasoning-items m))
+                       (fx= (len (chatmsgcore-reasoning-content m)) 0)
+                       (fx= (len (chatmsgcore-thinking-sig m)) 0))
                 m
                 (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m)
                   (chatmsgcore-tool-call-id m) (chatmsgcore-tool-name m)
-                  (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m) nil ""
+                  (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m) nil "" "" ""
                   (chatmsgcore-images m)))
           (strip-reasoning-items (cdr ms))))))
 
@@ -292,7 +325,7 @@
 
   ;; Mutable-free SSE stream accumulator state across chunks (including prompt-cache and Responses reasoning items).
   (struct SseAcc
-    (text str) (thinking str) (partials (map i64 PartialTool)) (tool-calls (list tools/ToolCall))
+    (text str) (thinking str) (thinking-sig str) (partials (map i64 PartialTool)) (tool-calls (list tools/ToolCall))
     (reasoning-items (list str))
     (in-tokens i64) (out-tokens i64) (cache-read-tokens i64) (cache-write-tokens i64)
     (gem-cand-tokens i64) (gem-thought-tokens i64)
@@ -332,13 +365,16 @@
         ((or (equal p "openai-responses") (equal p "responses")) "openai-responses")
         (t "openai"))))
 
-  ;; Resolve active wire dialect honoring LlmExtOpts while forbidding cross-vendor credential redirection.
+  ;; Resolve active wire dialect honoring LlmExtOpts while forbidding cross-vendor credential redirection
+  ;; (allowing deepseek to opt into its native Anthropic-compatible Messages endpoint).
   (def effective-dialect ((provider str) (opts LlmExtOpts)) -> str
-    (let* ((base-d (provider-dialect provider))
+    (let* ((p (string-downcase (lh/trim-ows provider)))
+           (base-d (provider-dialect provider))
            (ad (string-downcase (lh/trim-ows (llmextopts-api-dialect opts)))))
       (cond
         ((fx= (len ad) 0) base-d)
         ((or (equal base-d "anthropic") (equal base-d "google")) base-d)
+        ((and (equal p "deepseek") (equal ad "anthropic")) "anthropic")
         ((or (equal ad "openai-responses") (equal ad "responses")) "openai-responses")
         ((or (equal ad "openai") (equal ad "openai-chat") (equal ad "chat-completions")) "openai")
         (t base-d))))
@@ -384,7 +420,11 @@
       (cond
         ((and (fx> (len b) 0) (not (valid-api-base-url-p b))) "")
         ((equal d "anthropic")
-         (cat (if (fx> (len b) 0) b "https://api.anthropic.com") "/v1/messages"))
+         (cat (cond
+                ((fx> (len b) 0) b)
+                ((equal p "deepseek") "https://api.deepseek.com/anthropic")
+                (t "https://api.anthropic.com"))
+           "/v1/messages"))
         ((equal d "google")
          (cat (if (fx> (len b) 0) b "https://generativelanguage.googleapis.com")
            "/v1beta/models/" (url-encode-segment model) ":streamGenerateContent?alt=sse"))
@@ -520,10 +560,15 @@
                       (if cache-here ",\"cache_control\":{\"type\":\"ephemeral\"}" "")
                       "}]}")))
                  ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
-                  (let ((txt-part (if (fx> (len (chatmsg-content m)) 0)
-                                    (cat "{\"type\":\"text\",\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
-                                    "")))
-                    (cat "{\"role\":\"assistant\",\"content\":[" txt-part
+                  (let* ((th-blk (if (fx> (len (chatmsg-reasoning-content m)) 0)
+                                   (lcost/anthropic-thinking-block-json
+                                     (chatmsg-reasoning-content m) (chatmsg-thinking-sig m))
+                                   ""))
+                         (th-part (if (fx> (len th-blk) 0) (cat th-blk ",") ""))
+                         (txt-part (if (fx> (len (chatmsg-content m)) 0)
+                                     (cat "{\"type\":\"text\",\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
+                                     "")))
+                    (cat "{\"role\":\"assistant\",\"content\":[" th-part txt-part
                       (encode-tool-calls-json-ex "anthropic" cache-here (chatmsg-tool-calls m) t (strbuf-new 256))
                       "]}")))
                  ((not (null imgs))
@@ -575,9 +620,14 @@
                  (item
                    (cond
                      ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
-                      (cat "{\"role\":\"assistant\",\"content\":" (js/json-quote-str (chatmsg-content m))
-                        ",\"tool_calls\":["
-                        (encode-tool-calls-json-ex "openai" nil (chatmsg-tool-calls m) t (strbuf-new 256)) "]}"))
+                      (let ((rc-part (if (fx> (len (chatmsg-reasoning-content m)) 0)
+                                       (cat ",\"reasoning_content\":"
+                                         (js/json-quote-str (chatmsg-reasoning-content m)))
+                                       "")))
+                        (cat "{\"role\":\"assistant\",\"content\":" (js/json-quote-str (chatmsg-content m))
+                          rc-part
+                          ",\"tool_calls\":["
+                          (encode-tool-calls-json-ex "openai" nil (chatmsg-tool-calls m) t (strbuf-new 256)) "]}")))
                      ((not (null imgs))
                       (let ((txt-part (if (fx> (len (chatmsg-content m)) 0)
                                         (cat "{\"type\":\"text\",\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
@@ -725,9 +775,13 @@
                             (ec (cat ",\"system\":[{\"type\":\"text\",\"text\":" (js/json-quote-str sys)
                                   ",\"cache_control\":{\"type\":\"ephemeral\"}}]"))
                             (t (cat ",\"system\":" (js/json-quote-str sys)))))
+                (ds-th (lcost/deepseek-anthropic-thinking-fields
+                         (llmconfig-provider cfg) (llmconfig-model cfg)
+                         (llmextopts-reasoning-effort opts)))
                 (body (cat "{\"model\":" (js/json-quote-str (llmconfig-model cfg))
                         ",\"max_tokens\":" (str max-t)
                         ",\"stream\":true"
+                        ds-th
                         sys-part
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
                         ",\"messages\":[" (encode-anthropic-msgs-ex history ec t (strbuf-new 1024)) "]}")))
@@ -826,13 +880,18 @@
   (def- (jint a) ((m a) (k str) (defv i64)) -> i64
     (js/json-get-int m k defv))
 
+  ;; Safe polymorphic field lookup returning non-negative i64 or fallback from any parsed JSON node.
+  (def- (jint-nn a) ((m a) (k str) (defv i64)) -> i64
+    (let ((v (js/json-get-int m k defv)))
+      (if (fx> v 0) v 0)))
+
   ;; Create a fresh empty SseAcc state.
   (def- sse-init () -> SseAcc
-    (make-sseacc "" "" (map) nil nil 0 0 0 0 0 0 "" nil nil nil))
+    (make-sseacc "" "" "" (map) nil nil 0 0 0 0 0 0 "" nil nil nil))
 
   ;; Record a fatal SSE protocol/provider error on SseAcc.
   (def- sse-set-err ((st SseAcc) (e LlmError)) -> SseAcc
-    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (sseacc-partials st)
       (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -840,7 +899,7 @@
 
   ;; Return updated SseAcc with appended assistant text delta.
   (def- sse-append-text ((st SseAcc) (tx str)) -> SseAcc
-    (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-partials st)
+    (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-thinking-sig st) (sseacc-partials st)
       (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -848,7 +907,15 @@
 
   ;; Return updated SseAcc with appended reasoning/thinking delta.
   (def- sse-append-thinking ((st SseAcc) (tk str)) -> SseAcc
-    (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tk) (sseacc-partials st)
+    (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tk) (sseacc-thinking-sig st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with appended Anthropic thinking signature delta.
+  (def- sse-append-thinking-sig ((st SseAcc) (sig str)) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (cat (sseacc-thinking-sig st) sig) (sseacc-partials st)
       (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -856,7 +923,7 @@
 
   ;; Return updated SseAcc with appended Responses API reasoning output item JSON.
   (def- sse-append-reasoning-item ((st SseAcc) (raw-item str)) -> SseAcc
-    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (sseacc-partials st)
       (sseacc-tool-calls st) (append (sseacc-reasoning-items st) (list raw-item))
       (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
@@ -865,7 +932,7 @@
 
   ;; Return updated SseAcc with updated partial-tool map and completed tool-call list.
   (def- sse-with-tools ((st SseAcc) (pm (map i64 PartialTool)) (tcs (list tools/ToolCall))) -> SseAcc
-    (make-sseacc (sseacc-text st) (sseacc-thinking st) pm tcs (sseacc-reasoning-items st)
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) pm tcs (sseacc-reasoning-items st)
       (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -874,16 +941,18 @@
   ;; Return updated SseAcc with updated token usage, cache usage, stop-reason, done, and terminal flags.
   (def- sse-with-usage ((st SseAcc) (it i64) (ot i64) (cr i64) (cw i64)
                         (sr str) (done bool) (term bool)) -> SseAcc
-    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (nonneg-i64 it) (nonneg-i64 ot)
+      (nonneg-i64 cr) (nonneg-i64 cw)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       sr done term (sseacc-err st)))
 
   ;; Return updated SseAcc tracking Gemini candidate and thought output counters independently.
   (def- sse-with-gemini-usage ((st SseAcc) (it i64) (cand-t i64) (th-t i64) (ot i64)
                                (cr i64) (cw i64)) -> SseAcc
-    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw cand-t th-t
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (nonneg-i64 it) (nonneg-i64 ot)
+      (nonneg-i64 cr) (nonneg-i64 cw) (nonneg-i64 cand-t) (nonneg-i64 th-t)
       (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
 
   ;; Validate & flush all accumulated partial tool calls (rejects malformed JSON arguments).
@@ -949,6 +1018,9 @@
                   (let ((tk (jstr dl "thinking" "")))
                     (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
                     (sse-append-thinking st tk)))
+                 ((equal dt "signature_delta")
+                  (let ((sg (jstr dl "signature" "")))
+                    (if (fx> (len sg) 0) (sse-append-thinking-sig st sg) st)))
                  ((equal dt "input_json_delta")
                   (let ((pt (get (sseacc-partials st) idx))
                         (pj (jstr dl "partial_json" "")))
@@ -976,11 +1048,11 @@
          (let* ((dl (get obj "delta"))
                 (us (get obj "usage"))
                 (sr (if (mapp dl) (jstr dl "stop_reason" (sseacc-stop-reason st)) (sseacc-stop-reason st)))
-                (it (if (mapp us) (jint us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
-                (ot (if (mapp us) (jint us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
-                (cr (if (mapp us) (jint us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
+                (it (if (mapp us) (jint-nn us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
+                (ot (if (mapp us) (jint-nn us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+                (cr (if (mapp us) (jint-nn us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
                       (sseacc-cache-read-tokens st)))
-                (cw (if (mapp us) (jint us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
+                (cw (if (mapp us) (jint-nn us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
                       (sseacc-cache-write-tokens st))))
            (on-delta (DeltaUsage it ot))
            (if (and (mapp us) (or (not (fx= cr (sseacc-cache-read-tokens st)))
@@ -991,10 +1063,10 @@
         ((equal et "message_start")
          (let* ((msg (get obj "message"))
                 (us (if (mapp msg) (get msg "usage") nil))
-                (it (if (mapp us) (jint us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
-                (cr (if (mapp us) (jint us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
+                (it (if (mapp us) (jint-nn us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
+                (cr (if (mapp us) (jint-nn us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
                       (sseacc-cache-read-tokens st)))
-                (cw (if (mapp us) (jint us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
+                (cw (if (mapp us) (jint-nn us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
                       (sseacc-cache-write-tokens st))))
            (if (and (mapp us) (or (fx> cr 0) (fx> cw 0)))
              (on-delta (DeltaCacheUsage cr cw))
@@ -1040,16 +1112,24 @@
         (sse-set-err st (classify-stream-err (jstr err-obj "type" "error") (jstr err-obj "message" "OpenAI error")))
         (let* ((us (get obj "usage"))
                (ptd (if (mapp us) (jget us "prompt_tokens_details") (jnode nil)))
-               (cr (if (mapp ptd) (jint ptd "cached_tokens" (sseacc-cache-read-tokens st))
-                     (sseacc-cache-read-tokens st)))
+               (ds-hit (if (mapp us) (jint us "prompt_cache_hit_tokens" -1) -1))
+               (ds-miss (if (mapp us) (jint us "prompt_cache_miss_tokens" -1) -1))
+               (cr-raw (cond
+                         ((fx>= ds-hit 0) ds-hit)
+                         ((mapp ptd) (jint-nn ptd "cached_tokens" (sseacc-cache-read-tokens st)))
+                         (t (sseacc-cache-read-tokens st))))
                (raw-it (if (mapp us) (jint us "prompt_tokens" -1) -1))
-               ;; OpenAI prompt_tokens includes cached_tokens; normalize to uncached input tokens.
-               (it (if (fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0) (sseacc-in-tokens st)))
-               (ot (if (mapp us) (jint us "completion_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+               (cr (if (and (fx>= raw-it 0) (fx> cr-raw raw-it)) (nonneg-i64 raw-it) (nonneg-i64 cr-raw)))
+               ;; OpenAI/DeepSeek prompt_tokens includes cached_tokens; prefer explicit prompt_cache_miss_tokens.
+               (it (cond
+                     ((fx>= ds-miss 0) ds-miss)
+                     ((fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0))
+                     (t (sseacc-in-tokens st))))
+               (ot (if (mapp us) (jint-nn us "completion_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
                (cw (sseacc-cache-write-tokens st))
                (ch (get obj "choices")))
           (if (and (mapp us) (or (fx> it 0) (fx> ot 0))) (on-delta (DeltaUsage it ot)) t)
-          (if (and (mapp ptd) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t)
+          (if (and (mapp us) (or (fx>= ds-hit 0) (mapp ptd)) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t)
           (if (or (not (vecp ch)) (fx= (len ch) 0))
             (sse-with-usage st it ot cr cw (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st))
             (let ((c0 (at ch 0)))
@@ -1067,7 +1147,7 @@
                               (sseacc-partials st))))
                   (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
                   (if (fx> (len tx) 0) (on-delta (DeltaText tx)) t)
-                  (make-sseacc (cat (sseacc-text st) tx) (cat (sseacc-thinking st) tk) pm2
+                  (make-sseacc (cat (sseacc-text st) tx) (cat (sseacc-thinking st) tk) (sseacc-thinking-sig st) pm2
                     (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
                     (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
                     fr (sseacc-done st) term (sseacc-err st))))))))))
@@ -1114,12 +1194,12 @@
     (let* ((resp (jget obj "response"))
            (us (if (mapp resp) (jget resp "usage") (jget obj "usage")))
            (itd (if (mapp us) (jget us "input_tokens_details") (jnode nil)))
-           (cr (if (mapp itd) (jint itd "cached_tokens" (sseacc-cache-read-tokens st))
+           (cr (if (mapp itd) (jint-nn itd "cached_tokens" (sseacc-cache-read-tokens st))
                  (sseacc-cache-read-tokens st)))
            (raw-it (if (mapp us) (jint us "input_tokens" -1) -1))
            ;; OpenAI Responses input_tokens includes cached_tokens; normalize to uncached input tokens.
            (it (if (fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0) (sseacc-in-tokens st)))
-           (ot (if (mapp us) (jint us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+           (ot (if (mapp us) (jint-nn us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
            (cw (sseacc-cache-write-tokens st))
            (def-st (if (equal et "response.incomplete") "incomplete" "completed"))
            (status (string-downcase (if (mapp resp) (jstr resp "status" def-st) (jstr obj "status" def-st))))
@@ -1135,13 +1215,13 @@
         ((equal status "incomplete")
          (let ((ir (responses-incomplete-reason resp obj)))
            (on-delta (DeltaDone ir))
-           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) nil (sseacc-reasoning-items st0)
+           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (sseacc-thinking-sig st0) (map) nil (sseacc-reasoning-items st0)
              it ot cr cw 0 0 ir t t nil)))
         (t
          ;; Only finalized function_call_arguments.done tool calls execute; drop any unfinalized partials.
          (let ((sr (if (null (sseacc-tool-calls st0)) "end_turn" "tool_use")))
            (on-delta (DeltaDone sr))
-           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) (sseacc-tool-calls st0)
+           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (sseacc-thinking-sig st0) (map) (sseacc-tool-calls st0)
              (sseacc-reasoning-items st0) it ot cr cw 0 0 sr t t nil))))))
 
   ;; Process one OpenAI Responses API (/v1/responses) SSE JSON payload.
@@ -1258,7 +1338,7 @@
       (if (mapp err-obj)
         (sse-set-err st (classify-stream-err (jstr err-obj "status" "error") (jstr err-obj "message" "Gemini error")))
         (let* ((um (get obj "usageMetadata"))
-               (cr (if (mapp um) (jint um "cachedContentTokenCount" (sseacc-cache-read-tokens st))
+               (cr (if (mapp um) (jint-nn um "cachedContentTokenCount" (sseacc-cache-read-tokens st))
                      (sseacc-cache-read-tokens st)))
                (raw-it (if (mapp um) (jint um "promptTokenCount" -1) -1))
                ;; Gemini promptTokenCount includes cachedContentTokenCount; normalize to uncached input tokens.
@@ -1323,7 +1403,7 @@
                     ((res/Err e) (sse-set-err st e))
                     ((res/Ok flushed)
                      (on-delta (DeltaDone fr))
-                     (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
+                     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (map)
                        (append (sseacc-tool-calls st) flushed) (sseacc-reasoning-items st)
                        (sseacc-in-tokens st) (sseacc-out-tokens st)
                        (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
@@ -1331,7 +1411,7 @@
                        fr t t (sseacc-err st)))))
                  (t
                   (on-delta (DeltaDone fr))
-                  (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
+                  (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-thinking-sig st) (map)
                     (sseacc-tool-calls st) (sseacc-reasoning-items st)
                     (sseacc-in-tokens st) (sseacc-out-tokens st)
                     (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
@@ -1406,14 +1486,14 @@
          (match (flush-partials-loop (map-keys (sseacc-partials fin0)) (sseacc-partials fin0) nil on-delta)
            ((res/Err e) (res/Err (cons conn (wrap-stream-err fin0 e))))
            ((res/Ok flushed)
-            (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
+            (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (sseacc-thinking-sig fin0) (map)
                                  (append (sseacc-tool-calls fin0) flushed) (sseacc-reasoning-items fin0)
                                  (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
                                  (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
                                  (sseacc-gem-cand-tokens fin0) (sseacc-gem-thought-tokens fin0)
                                  fr t t nil))))))
         (t
-         (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
+         (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (sseacc-thinking-sig fin0) (map)
                               (sseacc-tool-calls fin0) (sseacc-reasoning-items fin0)
                               (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
                               (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
@@ -1571,13 +1651,32 @@
                                      (in-tok i64) (out-tok i64)
                                      (cache-read i64) (cache-write i64))
       -> (tuple i64 i64 i64 i64 i64)
-    (let* ((rates (lcost/model-cost-rates provider model))
-           (cf (lcost/cache-read-factor20 provider model))
-           (ci (llmextopts-cost-in-per-mtok-micro opts))
-           (co (llmextopts-cost-out-per-mtok-micro opts))
-           (in-micro (if (fx> ci 0) ci (fx* (car rates) 10000)))
-           (out-micro (if (fx> co 0) co (fx* (cdr rates) 10000))))
-      (lcost/compute-cost-breakdown-micro-ex in-micro out-micro cf in-tok out-tok cache-read cache-write)))
+    (let* ((rates (lcost/model-cache-rates-micro provider model
+                    (llmextopts-cost-in-per-mtok-micro opts)
+                    (llmextopts-cost-out-per-mtok-micro opts))))
+      (lcost/compute-cost-breakdown-exact (at rates 0) (at rates 1) (at rates 2) (at rates 3)
+        in-tok out-tok cache-read cache-write)))
+
+  ;; Compute prompt cache hit rate in basis points (delegates to alien_harness.llm_cost).
+  (def cache-hit-rate-bps ((in-tok i64) (cache-read i64) (cache-write i64)) -> i64
+    (lcost/cache-hit-rate-bps in-tok cache-read cache-write))
+
+  ;; Format basis points (0..10000) as exact "W.FF%" string (delegates to alien_harness.llm_cost).
+  (def format-bps-pct ((bps i64)) -> str
+    (lcost/format-bps-pct bps))
+
+  ;; Estimate integer micro-USD saved by prompt cache hits (delegates to alien_harness.llm_cost).
+  (def estimate-cache-savings-micro ((provider str) (model str) (in-override i64)
+                                     (out-override i64) (cache-read i64)) -> i64
+    (lcost/estimate-cache-savings-micro provider model in-override out-override cache-read))
+
+  ;; Return provider/model context window size in tokens (delegates to alien_harness.llm_cost).
+  (def model-context-window ((provider str) (model str)) -> i64
+    (lcost/model-context-window provider model))
+
+  ;; Return token compaction threshold for provider/model (delegates to alien_harness.llm_cost).
+  (def compaction-token-threshold ((provider str) (model str)) -> i64
+    (lcost/compaction-token-threshold provider model))
 
   ;; Estimate exact integer micro-USD cost for a turn using built-in provider/model pricing.
   (def estimate-turn-cost-micro-usd ((provider str) (model str) (in-tok i64) (out-tok i64)
@@ -1650,6 +1749,65 @@
        (skip-orphan-tools (cdr ms) (fx+ extra 1)))
       (t (cons ms extra))))
 
+  ;; Sum character lengths of ToolCall name + arguments for token estimation.
+  (def- toolcalls-chars ((tcs (list tools/ToolCall)) (acc i64)) -> i64
+    (if (null tcs)
+      acc
+      (let ((tc (car tcs)))
+        (toolcalls-chars (cdr tcs)
+          (fx+ acc (fx+ (len (tools/toolcall-name tc)) (len (tools/toolcall-args-json tc))))))))
+
+  ;; Sum character lengths of raw reasoning item JSON strings for token estimation.
+  (def- strlist-chars ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (strlist-chars (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Estimate total prompt tokens across conversation history (chars/4 + per-message overhead).
+  (def- estimate-history-tokens ((ms (list ChatMsg)) (tot-chars i64) (cnt i64)) -> i64
+    (if (null ms)
+      (lcost/estimate-tokens-from-chars tot-chars cnt)
+      (let* ((m (car ms))
+             (c (lcost/estimate-msg-chars (chatmsg-content m) (chatmsg-reasoning-content m)
+                  (toolcalls-chars (chatmsg-tool-calls m) 0)
+                  (strlist-chars (chatmsg-reasoning-items m) 0))))
+        (estimate-history-tokens (cdr ms) (fx+ tot-chars c) (fx+ cnt 1)))))
+
+  ;; Convert ChatMsgs to lightweight loop_guard MsgEntry pairs for micro-compaction.
+  (def- msgs->lg-entries ((ms (list ChatMsg)) (acc (list lg/MsgEntry))) -> (list lg/MsgEntry)
+    (if (null ms)
+      (reverse acc)
+      (let ((m (car ms)))
+        (msgs->lg-entries (cdr ms)
+          (cons (lg/make-msgentry (chatmsg-role m) (chatmsg-content m)) acc)))))
+
+  ;; Apply pruned MsgEntry contents back onto ChatMsgs (leaving non-tool/recent unchanged).
+  (def- apply-lg-entries ((ms (list ChatMsg)) (es (list lg/MsgEntry)) (acc (list ChatMsg))) -> (list ChatMsg)
+    (if (or (null ms) (null es))
+      (reverse acc)
+      (let* ((m (car ms))
+             (c (lg/msgentry-content (car es)))
+             (m2 (if (equal c (chatmsg-content m)) m (chatmsg-with-content m c))))
+        (apply-lg-entries (cdr ms) (cdr es) (cons m2 acc)))))
+
+  ;; Compact conversation history only when estimated tokens exceed compaction-token-threshold.
+  ;; Applies micro-compact-outputs on stale bulky tool outputs AND drops old messages safely.
+  (def compact-history-for-budget ((provider str) (model str) (ms (list ChatMsg))) -> (list ChatMsg)
+    (let* ((n (len ms))
+           (thresh (compaction-token-threshold provider model))
+           (est (estimate-history-tokens ms 0 0)))
+      (if (or (fx<= n 18) (fx<= est thresh))
+        ms
+        (let* ((pruned (apply-lg-entries ms (lg/micro-compact-outputs (msgs->lg-entries ms nil) 12 512) nil))
+               (first-msg (chatmsg-with-entry-id (car pruned) ""))
+               (raw-drop (fx- n 17))
+               (raw-tail (drop-msgs (cdr pruned) raw-drop))
+               (aligned (skip-orphan-tools raw-tail 0))
+               (tail (car aligned))
+               (dropped (fx+ raw-drop (cdr aligned)))
+               (summary (make-chatmsg "user"
+                          (cat "[Compacted " (str dropped) " earlier messages to fit context window]")
+                          "" "" nil)))
+          (cons first-msg (cons summary tail))))))
+
   ;; Compact conversation history above 40 messages on a safe turn boundary
   ;; (preserving opening goal without stale entry-id, summary notice, and exact tagged recent tail).
   (def compact-history ((ms (list ChatMsg))) -> (list ChatMsg)
@@ -1690,7 +1848,7 @@
              (nm (tools/toolbatchresult-name r))
              (raw-body (if ok (tools/toolbatchresult-output r) (cat "ERROR: " (tools/toolbatchresult-output r))))
              (img-pr (if (and ok (equal nm "read_image")) (mm/extract-tool-image-block raw-body) nil))
-             (body (if (null img-pr) raw-body (car img-pr)))
+             (body (bound-tool-output cid (if (null img-pr) raw-body (car img-pr))))
              (msg (if (null img-pr)
                     (make-chatmsg "tool" body cid nm nil)
                     (chatmsg-with-images (make-chatmsg "tool" body cid nm nil) (list (cdr img-pr)))))
@@ -1751,13 +1909,14 @@
              (stream-with-failover-ex cfg2 (strip-reasoning-items history) specs (fx- hops-left 1)
                (adapt-failover-opts cfg cfg2 opts) on-delta check-abort on-failover)))))))
 
-  ;; Internal multi-turn accumulator tracking token totals, cache counts, and exact per-segment cost components.
+  ;; Internal multi-turn accumulator tracking token totals, cache counts, loop guard, budget, and costs.
   (struct LoopAcc
     (turn i64) (max-t i64) (tot-in i64) (tot-out i64) (tot-cr i64) (tot-cw i64)
     (seg-prov str) (seg-mod str) (seg-opts LlmExtOpts)
     (seg-in i64) (seg-out i64) (seg-cr i64) (seg-cw i64)
     (prior-bd (tuple i64 i64 i64 i64 i64))
-    (last-txt str) (last-th str) (tr-acc (list (tuple str str str bool))))
+    (last-txt str) (last-th str) (tr-acc (list (tuple str str str bool)))
+    (guard lg/LoopGuardState) (budget peng/BudgetLimits))
 
   ;; Add two 5-tuple micro-USD cost breakdowns component-wise.
   (def- add-cost-bd ((a (tuple i64 i64 i64 i64 i64)) (b (tuple i64 i64 i64 i64 i64)))
@@ -1807,7 +1966,47 @@
         flushed
         (sseacc-text acc)
         (sseacc-thinking acc)
-        tr2)))
+        tr2
+        (loopacc-guard la)
+        (loopacc-budget la))))
+
+  ;; Record one batch of tool calls + results into LoopGuardState returning (next-guard . break-verdict).
+  (def- check-batch-loop-guard ((gs lg/LoopGuardState) (tcs (list tools/ToolCall))
+                                (rs (list (tuple str str str bool)))) -> (pair lg/LoopGuardState sym)
+    (cond
+      ((or (null tcs) (null rs)) (cons gs 'continue))
+      (t
+       (let* ((tc (car tcs))
+              (r (car rs))
+              (ok (not (at r 3)))
+              (err-s (if ok "" (at r 2)))
+              (obs (lg/make-callobs (tools/toolcall-name tc)
+                     (pheng/fnv64-hex (tools/toolcall-args-json tc)) ok err-s))
+              (pr (lg/record-and-check-loop gs obs))
+              (v (cdr pr)))
+         (if (or (eq v 'break-repeat) (eq v 'break-fail) (eq v 'break-oscillate))
+           pr
+           (check-batch-loop-guard (car pr) (cdr tcs) (cdr rs)))))))
+
+  ;; Rebuild LoopAcc replacing only its LoopGuardState.
+  (def- loopacc-with-guard ((la LoopAcc) (gs lg/LoopGuardState)) -> LoopAcc
+    (make-loopacc (loopacc-turn la) (loopacc-max-t la) (loopacc-tot-in la) (loopacc-tot-out la)
+      (loopacc-tot-cr la) (loopacc-tot-cw la) (loopacc-seg-prov la) (loopacc-seg-mod la)
+      (loopacc-seg-opts la) (loopacc-seg-in la) (loopacc-seg-out la) (loopacc-seg-cr la)
+      (loopacc-seg-cw la) (loopacc-prior-bd la) (loopacc-last-txt la) (loopacc-last-th la)
+      (loopacc-tr-acc la) gs (loopacc-budget la)))
+
+  ;; Smart-truncate oversized tool result text (> 65536 chars) keeping normal outputs byte-identical.
+  (def- bound-tool-output ((cid str) (body str)) -> str
+    (if (fx> (len body) 65536) (lg/smart-truncate-output body 65536 cid) body))
+
+  ;; Check active BudgetLimits against accumulated LoopAcc usage returning (verdict dim).
+  (def- loopacc-budget-check ((la LoopAcc)) -> (tuple sym str)
+    (let* ((lim (loopacc-budget la))
+           (toks (fx+ (fx+ (loopacc-tot-in la) (loopacc-tot-out la))
+                      (fx+ (loopacc-tot-cr la) (loopacc-tot-cw la))))
+           (usd (at (add-cost-bd (loopacc-prior-bd la) (loopacc-cur-seg-bd la)) 4)))
+      (peng/budget-ceiling-detail lim (peng/make-budgetusage (loopacc-turn la) toks usd))))
 
   ;; Tail-recursive multi-turn agentic loop returning (AgentTurnOutcome . TurnCostStats).
   ;; Polls steering BOTH after tool batches AND before returning a text-only final reply.
@@ -1837,8 +2036,13 @@
                  (llmconfig-provider cfg) (llmconfig-model cfg) "max_turns"
                  (cat "reached max_turns (" (str max-t) ") before final assistant response"))
            (loopacc-stats la)))
+        ((eq (at (loopacc-budget-check la) 0) 'stop)
+         (cons (make-agentturnoutcome nil last-txt last-th tr-acc history tot-in tot-out turn
+                 (llmconfig-provider cfg) (llmconfig-model cfg) "budget_exceeded"
+                 (cat "budget ceiling exceeded on dimension: " (at (loopacc-budget-check la) 1)))
+           (loopacc-stats la)))
         (t
-         (let ((hist0 (compact-history history)))
+         (let ((hist0 (compact-history-for-budget (llmconfig-provider cfg) (llmconfig-model cfg) history)))
            (match (stream-with-failover-ex cfg hist0 specs 3 opts on-delta check-abort on-failover)
              ((res/Err e)
               (match e
@@ -1872,7 +2076,9 @@
                      (tcs (sseacc-tool-calls acc))
                      (a-msg (make-chatmsgcore "assistant" (sseacc-text acc) "" "" tcs ""
                               (sseacc-reasoning-items acc)
-                              (cat (string-downcase prov) "/" (string-downcase mod)) nil))
+                              (cat (string-downcase prov) "/" (string-downcase mod))
+                              (sseacc-thinking acc)
+                              (sseacc-thinking-sig acc) nil))
                      (hist1 (append hist0 (list a-msg))))
                 (if (null tcs)
                   (let* ((la1 (loopacc-advance la acc prov mod opts2 tr-acc))
@@ -1889,12 +2095,20 @@
                         (loopacc-stats la1))))
                   (let* ((tr-pr (run-tool-calls tcs exec-tool check-abort))
                          (tool-msgs (car tr-pr))
-                         (tr2 (append tr-acc (cdr tr-pr)))
-                         (la2 (loopacc-advance la acc prov mod opts2 tr2))
+                         (tool-recs (cdr tr-pr))
+                         (tr2 (append tr-acc tool-recs))
+                         (lg-pr (check-batch-loop-guard (loopacc-guard la) tcs tool-recs))
+                         (lg-v (cdr lg-pr))
+                         (la2 (loopacc-with-guard (loopacc-advance la acc prov mod opts2 tr2) (car lg-pr)))
                          (steers (steers->msgs (poll-steers) nil))
                          (hist2 (append hist1 (append tool-msgs steers))))
-                    (agent-loop-step-ex cfg2 hist2 specs la2 opts2
-                      on-delta exec-tool poll-steers check-abort on-failover)))))))))))
+                    (if (or (eq lg-v 'break-repeat) (eq lg-v 'break-fail) (eq lg-v 'break-oscillate))
+                      (cons (make-agentturnoutcome nil (sseacc-text acc) (sseacc-thinking acc) tr2
+                              hist2 (loopacc-tot-in la2) (loopacc-tot-out la2) (loopacc-turn la2) prov mod
+                              "loop_break" (cat "doom-loop circuit breaker tripped: " (str lg-v)))
+                        (loopacc-stats la2))
+                      (agent-loop-step-ex cfg2 hist2 specs la2 opts2
+                        on-delta exec-tool poll-steers check-abort on-failover))))))))))))
 
   ;; Stamp aid onto the final assistant message in history (if untagged) so entry IDs stay exact after compaction.
   (def- stamp-last-assistant-id ((ms (list ChatMsg)) (aid str)) -> (list ChatMsg)
@@ -1905,6 +2119,34 @@
         (if (and (equal (chatmsg-role last-m) "assistant") (fx= (len (chatmsg-entry-id last-m)) 0))
           (reverse (cons (chatmsg-with-entry-id last-m aid) (cdr rev)))
           ms))))
+
+  ;; Run one complete user prompt with explicit BudgetLimits, journal entry IDs, and optional ImageBlocks.
+  (def (run-agent-loop-guarded !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
+                                                     (user-images (list mm/ImageBlock))
+                                                     (specs (list tools/ToolSpec))
+                                                     (on-delta (fn (StreamDelta) bool !e1))
+                                                     (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                                     (poll-steers (fn () (list str) !e3))
+                                                     (check-abort (fn () bool !e4))
+                                                     (on-failover (fn (str str str) (? LlmConfig) !e5))
+                                                     (opts LlmExtOpts) (uid str) (aid str)
+                                                     (budget peng/BudgetLimits))
+      -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (let* ((mt (let ((m (llmconfig-max-turns cfg))) (cond ((fx<= m 0) 12) ((fx> m 64) 64) (t m))))
+           (umsg (chatmsg-with-images (make-chatmsg-ex "user" user-prompt "" "" nil uid nil) user-images))
+           (hist1 (append history (list umsg)))
+           (la0 (make-loopacc 0 mt 0 0 0 0 (llmconfig-provider cfg) (llmconfig-model cfg)
+                  opts 0 0 0 0 (vec 0 0 0 0 0) "" "" nil
+                  (lg/make-loop-guard 5 4 16) budget))
+           (pr (agent-loop-step-ex cfg hist1 specs la0 opts on-delta exec-tool poll-steers check-abort on-failover))
+           (out (car pr)))
+      (cons (make-agentturnoutcome (agentturnoutcome-ok out) (agentturnoutcome-text out)
+              (agentturnoutcome-thinking out) (agentturnoutcome-tool-results out)
+              (stamp-last-assistant-id (agentturnoutcome-history out) aid)
+              (agentturnoutcome-in-tokens out) (agentturnoutcome-out-tokens out)
+              (agentturnoutcome-turns out) (agentturnoutcome-provider out) (agentturnoutcome-model out)
+              (agentturnoutcome-stop-reason out) (agentturnoutcome-err out))
+        (cdr pr))))
 
   ;; Run one complete user prompt stamping exact journal entry IDs (uid, aid) and optional ImageBlocks.
   (def (run-agent-loop-tagged-mm !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
@@ -1917,20 +2159,8 @@
                                                       (on-failover (fn (str str str) (? LlmConfig) !e5))
                                                       (opts LlmExtOpts) (uid str) (aid str))
       -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
-    (let* ((mt (let ((m (llmconfig-max-turns cfg))) (cond ((fx<= m 0) 12) ((fx> m 64) 64) (t m))))
-           (umsg (chatmsg-with-images (make-chatmsg-ex "user" user-prompt "" "" nil uid nil) user-images))
-           (hist1 (append history (list umsg)))
-           (la0 (make-loopacc 0 mt 0 0 0 0 (llmconfig-provider cfg) (llmconfig-model cfg)
-                  opts 0 0 0 0 (vec 0 0 0 0 0) "" "" nil))
-           (pr (agent-loop-step-ex cfg hist1 specs la0 opts on-delta exec-tool poll-steers check-abort on-failover))
-           (out (car pr)))
-      (cons (make-agentturnoutcome (agentturnoutcome-ok out) (agentturnoutcome-text out)
-              (agentturnoutcome-thinking out) (agentturnoutcome-tool-results out)
-              (stamp-last-assistant-id (agentturnoutcome-history out) aid)
-              (agentturnoutcome-in-tokens out) (agentturnoutcome-out-tokens out)
-              (agentturnoutcome-turns out) (agentturnoutcome-provider out) (agentturnoutcome-model out)
-              (agentturnoutcome-stop-reason out) (agentturnoutcome-err out))
-        (cdr pr))))
+    (run-agent-loop-guarded cfg history user-prompt user-images specs on-delta exec-tool
+      poll-steers check-abort on-failover opts uid aid (peng/make-budgetlimits 0 0 0)))
 
   ;; Run one complete user prompt stamping exact journal entry IDs (uid, aid) directly onto ChatMsgs
   ;; so even automatic 40-message compaction preserves 100% exact firstKeptEntryId alignment.

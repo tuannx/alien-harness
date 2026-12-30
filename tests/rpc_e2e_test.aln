@@ -235,7 +235,7 @@
                    ""))
          (r-seq (sh/exec-cmd
                   (list "/bin/sh" "-c"
-                    (cat "{ printf '{\"id\":\"q1\",\"type\":\"prompt\",\"message\":\"/spawn seqw one-for-one /usr/bin/seq 100000000000 100000003200\"}\\n'; "
+                    (cat "{ printf '{\"id\":\"q1\",\"type\":\"prompt\",\"message\":\"/spawn seqw one-for-one /usr/bin/seq 1 20000\"}\\n'; "
                          "sleep 1.2; printf '{\"id\":\"q2\",\"type\":\"prompt\",\"message\":\"/recall seqw\"}\\n'; } | "
                          bin " --mode rpc --allow-bash --workspace " ws))
                   ""))
@@ -324,6 +324,18 @@
       "---\nname: check-build\ndescription: Verify build health\n---\nRun make test.")
     (let* ((ver-r (sh/exec-cmd (list bin "--version") ""))
            (ver-ok (and (fx= (at ver-r 0) 0) (has-sub-p (at ver-r 1) "alien-harness 0.8.0")))
+           (help-r (sh/exec-cmd (list bin "--help") ""))
+           (help-s (sh/exec-cmd (list bin "-h") ""))
+           (help-ok (and (fx= (at help-r 0) 0) (fx= (at help-s 0) 0)
+                         (has-sub-p (at help-r 1) "Usage:")
+                         (has-sub-p (at help-r 1) "--bench-cache")
+                         (has-sub-p (at help-s 1) "Usage:")))
+           (bc-r (sh/exec-cmd (list bin "--bench-cache") ""))
+           (bc-out (at bc-r 1))
+           (bc-ok (and (fx= (at bc-r 0) 0)
+                       (has-sub-p bc-out "DeepSeek Cache-Hit Benchmark")
+                       (has-sub-p bc-out "cache_hit_rate=")
+                       (has-sub-p bc-out "reasoning_content")))
            (tui-r (sh/exec-cmd
                     (list bin "--ui" "tui" "--workspace" ws "--db" db-tui)
                     "/help\n/cost\n/skills\n/index\n/spawn-branch audit check hello\n/quit\n"))
@@ -358,7 +370,76 @@
                         (has-sub-p s2-line "\"sessionFile\":\"/tmp/sess.jsonl\"")
                         (has-sub-p rpc-out "\"id\":\"sw1\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":true"))))
       (sh/rm-rf root)
-      (and ver-ok tui-ok rpc-ok))))
+      (and ver-ok help-ok bc-ok tui-ok rpc-ok))))
+
+;; Verify PAR3 live RPC parallel read-only wave and multi-worker /index, find, and grep (default ACR workers).
+(def- verify-par3-and-multiworker-scan ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-harness-par3-e2e-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (_m1 (sh/mkdir-p (cat ws "/pkg/alpha")))
+         (_m2 (sh/mkdir-p (cat ws "/pkg/beta")))
+         (_m3 (sh/mkdir-p (cat ws "/pkg/gamma")))
+         (_m4 (sh/mkdir-p (cat ws "/pkg/delta")))
+         (_w1 (write-file (cat ws "/pkg/alpha/a.kt") "class AlphaToken { val id = 1 }\n"))
+         (_w2 (write-file (cat ws "/pkg/beta/b.kt") "class BetaToken { val id = 2 }\n"))
+         (_w3 (write-file (cat ws "/pkg/gamma/c.kt") "class GammaToken { val id = 3 }\n"))
+         (_w4 (write-file (cat ws "/pkg/delta/d.kt") "class DeltaToken { val id = 4 }\n"))
+         (s1 (cat "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":["
+                  "{\"index\":0,\"id\":\"tc_p0\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"pkg/alpha/a.kt\\\"}\"}},"
+                  "{\"index\":1,\"id\":\"tc_p1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"pkg/beta/b.kt\\\"}\"}},"
+                  "{\"index\":2,\"id\":\"tc_p2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"pkg/gamma/c.kt\\\"}\"}}"
+                  "]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":12}}\n\ndata: [DONE]\n\n"))
+         (s2 "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"par3-complete\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":45,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n")
+         (r1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s1)) "\r\n\r\n" s1))
+         (r2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s2)) "\r\n\r\n" s2))
+         (port1 (start-e2e-mock (list (cons 0 r1) (cons 0 r2))))
+         (par-r (sh/exec-env (list (cons "DEEPSEEK_API_KEY" "sk-test-par3")
+                                   (cons "ALIEN_ACR_WORKERS" nil))
+                  (list bin "--mode" "rpc" "--live-llm" "--provider" "deepseek"
+                        "--model" "deepseek-chat"
+                        "--api-base" (cat "http://127.0.0.1:" (str port1))
+                        "--workspace" ws "--no-session" "--db" (cat db "-par"))
+                  "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"read three\"}\n"))
+         (par-out (at par-r 1))
+         (par-jl (verify-jsonl-lines par-out 0 (len par-out) 0 0 0))
+         (s3 (cat "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":["
+                  "{\"index\":0,\"id\":\"tc_f0\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"pattern\\\":\\\"*.kt\\\"}\"}},"
+                  "{\"index\":1,\"id\":\"tc_g0\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"DeltaToken\\\"}\"}}"
+                  "]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n"))
+         (s4 "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"scan-complete\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n")
+         (r3 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s3)) "\r\n\r\n" s3))
+         (r4 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s4)) "\r\n\r\n" s4))
+         (port2 (start-e2e-mock (list (cons 0 r3) (cons 0 r4))))
+         (scan-cmds (cat "{\"id\":\"i1\",\"type\":\"prompt\",\"message\":\"/index\",\"streamingBehavior\":\"followUp\"}\n"
+                         "{\"id\":\"i2\",\"type\":\"prompt\",\"message\":\"/recall AlphaToken\",\"streamingBehavior\":\"followUp\"}\n"
+                         "{\"id\":\"i3\",\"type\":\"prompt\",\"message\":\"find and grep\",\"streamingBehavior\":\"followUp\"}\n"))
+         (scan-r (sh/exec-env (list (cons "DEEPSEEK_API_KEY" "sk-test-scan")
+                                    (cons "ALIEN_ACR_WORKERS" nil))
+                   (list bin "--mode" "rpc" "--live-llm" "--provider" "deepseek"
+                         "--model" "deepseek-chat"
+                         "--api-base" (cat "http://127.0.0.1:" (str port2))
+                         "--workspace" ws "--no-session" "--db" (cat db "-scan"))
+                   scan-cmds))
+         (scan-out (at scan-r 1))
+         (scan-jl (verify-jsonl-lines scan-out 0 (len scan-out) 0 0 0))
+         (par-ok (and (fx= (at par-r 0) 0)
+                      (fx= (cdr par-jl) 0)
+                      (fx= (count-lines-with par-out "\"type\":\"tool_execution_start\"" 0 (len par-out) 0 0) 3)
+                      (fx= (count-lines-with par-out "\"type\":\"tool_execution_end\"" 0 (len par-out) 0 0) 3)
+                      (has-sub-p par-out "\"toolCallId\":\"tc_p0\"")
+                      (has-sub-p par-out "\"toolCallId\":\"tc_p1\"")
+                      (has-sub-p par-out "\"toolCallId\":\"tc_p2\"")
+                      (has-sub-p par-out "par3-complete")))
+         (scan-ok (and (fx= (at scan-r 0) 0)
+                       (fx= (cdr scan-jl) 0)
+                       (has-sub-p scan-out "indexed 4 file(s)")
+                       (has-sub-p scan-out "AlphaToken")
+                       (has-sub-p scan-out "pkg/delta/d.kt")
+                       (has-sub-p scan-out "DeltaToken")
+                       (has-sub-p scan-out "scan-complete"))))
+    (sh/rm-rf root)
+    (and par-ok scan-ok)))
 
 ;; Poll for daemon state file existence up to tries * 50 ms.
 (def- wait-for-file ((p str) (tries i64)) -> bool (!fs-ro !actors)
@@ -760,6 +841,7 @@
          (mcp-http-ok (verify-rpc-mcp-http-boot bin))
          (v06-ok (verify-v06-e2e bin))
          (v07-ok (verify-v07-e2e bin))
+         (par3-ok (verify-par3-and-multiworker-scan bin))
          (all-ok (and (fx= rc 0) (fx= bad-lines 0) (fx>= good-lines 290)
                       (fx= settled-cnt 23) (fx= sleeper-starts 2)
                       (has-sub-p out "\"command\":\"get_state\"")
@@ -804,7 +886,7 @@
                       (has-sub-p out2 "exp-1")
                       (has-sub-p out2 "[arch/wal-rule]")
                       (has-sub-p out2 "protects harness state")
-                      live-sec-ok live-r2-ok mcp-http-ok v06-ok v07-ok)))
+                      live-sec-ok live-r2-ok mcp-http-ok v06-ok v07-ok par3-ok)))
     (sh/rm-rf db-dir)
     (if all-ok
       (progn
@@ -818,5 +900,6 @@
                     " live-r2=" (if live-r2-ok "ok" "FAIL")
                     " mcp-http=" (if mcp-http-ok "ok" "FAIL")
                     " v06=" (if v06-ok "ok" "FAIL")
-                    " v07=" (if v07-ok "ok" "FAIL")))
+                    " v07=" (if v07-ok "ok" "FAIL")
+                    " par3=" (if par3-ok "ok" "FAIL")))
         1))))
